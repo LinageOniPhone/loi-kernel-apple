@@ -1,0 +1,17 @@
+# Pinned upstream Apple A-series kernel and bootloader commits (from OrchardLinux/orchard)
+[linux]
+url = "https://github.com/OrchardLinux/linux.git"
+branch = "main"
+commit = "451f0f574b73716312d37b30b52db4a36a7381c0"
+defconfig = "orchard_apple16k_defconfig"
+dtbs = ["arch/arm64/boot/dts/apple/t8015-d22.dtb", "arch/arm64/boot/dts/apple/t8015-d221.dtb"]
+
+[m1n1]
+url = "https://github.com/OrchardLinux/m1n1.git"
+commit = "f792f78ce9cac305dca68fa627a6df0326f512d1"
+boot_contract = "BLS Type #1 (XBOOTLDR bc13c2ff-59e6-4262-a352-b275fd6f7172)"
+
+[pongo]
+url = "https://github.com/checkra1n/PongoOS.git"
+usb_vid = 0x05AC
+usb_pid = 0x4141

@@ -1,0 +1,18 @@
+[platform]
+name = "apple-a11-android17"
+arch = "arm64"
+page_size_kib = 16
+upstream_kernel_base = "OrchardLinux/linux (apple-16k)"
+loaders = ["pongo", "m1n1"]
+
+[[boards]]
+id = "d22"
+product = "iPhone10,3"
+dtb = "t8015-d22.dtb"
+modem = "qualcomm-mdm9655"
+
+[[boards]]
+id = "d221"
+product = "iPhone10,6"
+dtb = "t8015-d221.dtb"
+modem = "intel-xmm7480"
