@@ -22,6 +22,7 @@ cargo run -- boards
 3. Checks every option the fragments request against the final `.config`. It fails if any option was dropped or changed, and says when a symbol doesn't exist in the tree.
 4. Builds `Image.gz`, both board DTBs and the modules.
 5. Collects the results in `out/artifacts/`: `Image.gz`, `t8015-d22.dtb`, `t8015-d221.dtb`, `config`, `kernel.release` and `modules/`.
+6. Flattens the modules into `out/artifacts/ramdisk-modules/` for Android's first-stage init: every `.ko`, a `modules.dep` with `/lib/modules/<name>.ko` paths, a `modules.load` listing all of them, plus `modules.alias` and `modules.softdep`. All modules go in the ramdisk, so drivers that need firmware (`brcmfmac`, touch) probe while the ramdisk's `/lib/firmware` is reachable, and no vendor `modprobe` step is needed.
 
 The host needs `clang lld llvm bc bison flex dtc pahole libelf openssl`. CI
 (`.github/workflows/kernel.yml`) runs the same command on Ubuntu and uploads the artifacts.

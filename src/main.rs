@@ -1,6 +1,7 @@
 mod build;
 mod kconfig;
 mod manifest;
+mod ramdisk;
 
 use std::path::PathBuf;
 use std::thread;

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::kconfig;
 use crate::manifest::{PlatformManifest, Upstream};
+use crate::ramdisk;
 
 pub struct BuildOptions {
     pub repo: PathBuf,
@@ -94,6 +95,14 @@ pub fn build(upstream: &Upstream, boards: &PlatformManifest, opts: &BuildOptions
     if opts.modules {
         let staging = format!("INSTALL_MOD_PATH={}", artifacts.join("modules").display());
         make(&["modules_install", "INSTALL_MOD_STRIP=1", &staging])?;
+        let release = fs::read_to_string(artifacts.join("kernel.release"))?;
+        let installed = artifacts.join("modules/lib/modules").join(release.trim());
+        let flat = artifacts.join("ramdisk-modules");
+        if flat.exists() {
+            fs::remove_dir_all(&flat)?;
+        }
+        let count = ramdisk::flatten(&installed, &flat)?;
+        println!("{count} modules flattened for the first-stage ramdisk");
     }
     println!("artifacts in {}", artifacts.display());
     Ok(())
