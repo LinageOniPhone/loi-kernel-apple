@@ -1,10 +1,13 @@
-# Pinned upstream Apple A-series kernel and bootloader commits (from OrchardLinux/orchard)
+# Pinned upstream Apple A-series kernel and bootloader commits.
+# linux.commit matches OrchardLinux/orchard kernel/upstream.lock (Linux 7.3-rc1).
 [linux]
 url = "https://github.com/OrchardLinux/linux.git"
 branch = "main"
 commit = "451f0f574b73716312d37b30b52db4a36a7381c0"
 defconfig = "orchard_apple16k_defconfig"
-dtbs = ["arch/arm64/boot/dts/apple/t8015-d22.dtb", "arch/arm64/boot/dts/apple/t8015-d221.dtb"]
+# Merged onto the defconfig in order; `loi-kbuild build` fails if olddefconfig
+# drops or changes any option they request. Board DTBs come from boards/t8015.toml.
+fragments = ["configs/android17-base.cfg", "configs/apple-a11.cfg", "configs/16k-pages.cfg"]
 
 [m1n1]
 url = "https://github.com/OrchardLinux/m1n1.git"

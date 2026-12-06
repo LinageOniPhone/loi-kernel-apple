@@ -1,0 +1,42 @@
+name: Kernel
+
+on:
+  push:
+    branches: [main]
+    paths: [configs/**, boards/**, upstream.toml, src/**, Cargo.*, .github/workflows/kernel.yml]
+  pull_request:
+    paths: [configs/**, boards/**, upstream.toml, src/**, Cargo.*, .github/workflows/kernel.yml]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex clang lld llvm libelf-dev libssl-dev dwarves \
+            device-tree-compiler cpio kmod
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache kernel source
+        uses: actions/cache@v4
+        with:
+          path: linux
+          key: linux-${{ hashFiles('upstream.toml') }}
+      - name: Build kernel, DTBs and modules
+        run: cargo run --locked --release -- build --source linux --out out
+      - run: cd out/artifacts && sha256sum Image.gz *.dtb config | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-apple-a11-android17
+          path: |
+            out/artifacts/Image.gz
+            out/artifacts/*.dtb
+            out/artifacts/config
+            out/artifacts/kernel.release
+            out/artifacts/SHA256SUMS
+            out/artifacts/modules

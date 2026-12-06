@@ -2,6 +2,7 @@
 name = "apple-a11-android17"
 arch = "arm64"
 page_size_kib = 16
+dts_dir = "apple"
 upstream_kernel_base = "OrchardLinux/linux (apple-16k)"
 loaders = ["pongo", "m1n1"]
 
