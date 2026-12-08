@@ -1,0 +1,22 @@
+diff --git a/fs/fs_struct.c b/fs/fs_struct.c
+index 34699f3b6..c01c78430 100644
+--- a/fs/fs_struct.c
++++ b/fs/fs_struct.c
+@@ -192,9 +192,14 @@ static inline void validate_fs_switch(struct fs_struct *old_fs)
+ 	/* @old_fs may be dangling but for comparison it's fine */
+ 	if (old_fs != userspace_init_fs)
+ 		return;
+-	pr_warn("VFS: Pid 1 stopped sharing filesystem state\n");
+-	set_fs_root(userspace_init_fs, &init_fs.root);
+-	set_fs_pwd(userspace_init_fs, &init_fs.root);
++	/*
++	 * Android init spawns property_service threads sharing userspace_init_fs
++	 * before calling unshare(CLONE_NEWNS) in SetupMountNamespaces(). Resetting
++	 * userspace_init_fs to nullfs here chroots those threads into an empty
++	 * root and breaks all SELinux /sys/fs/selinux/access checks. Keep
++	 * userspace_init_fs on the active root instead.
++	 */
++	pr_warn_once("VFS: Pid 1 unshared fs_struct; preserving userspace_init_fs for sibling threads\n");
+ }
+ 
+ struct fs_struct *switch_fs_struct(struct fs_struct *new_fs)

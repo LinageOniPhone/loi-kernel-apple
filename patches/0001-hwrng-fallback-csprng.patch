@@ -1,0 +1,25 @@
+diff --git a/drivers/char/hw_random/core.c b/drivers/char/hw_random/core.c
+index 57eeefe90..980c621b8 100644
+--- a/drivers/char/hw_random/core.c
++++ b/drivers/char/hw_random/core.c
+@@ -247,8 +247,18 @@ static ssize_t rng_dev_read(struct file *filp, char __user *buf,
+ 	while (size) {
+ 		rng = get_current_rng();
+ 		if (!rng) {
+-			err = -ENODEV;
+-			goto out;
++			/* Fallback to kernel CSPRNG when no hardware TRNG is registered
++			 * (e.g. Apple A11 booted via m1n1), so Android prng_seeder does
++			 * not park forever on -ENODEV. */
++			len = min_t(size_t, size, sizeof(buffer));
++			get_random_bytes(buffer, len);
++			if (copy_to_user(buf + ret, buffer, len)) {
++				err = -EFAULT;
++				goto out;
++			}
++			size -= len;
++			ret += len;
++			continue;
+ 		}
+ 
+ 		if (mutex_lock_interruptible(&reading_mutex)) {
