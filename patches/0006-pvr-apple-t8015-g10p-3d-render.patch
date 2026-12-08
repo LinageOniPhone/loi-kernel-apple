@@ -1,0 +1,1002 @@
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index faa180874..7476085e1 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -161,6 +161,7 @@ static void pvr_apple_poll_work(struct work_struct *work);
+ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq);
+ static enum hrtimer_restart pvr_apple_poll_timer(struct hrtimer *timer);
+ static u32 pvr_apple_frag_retired(struct pvr_apple *apple);
++static u32 pvr_apple_frag_retired_seq(struct pvr_apple *apple);
+ 
+ /*
+  * GPU frequency scaling: devfreq picks an OPP from the time jobs were in
+@@ -1032,23 +1033,42 @@ int pvr_apple_wait_idle(struct pvr_apple *apple, unsigned int timeout_us)
+  * context 0 to another VM until that VM's jobs have retired.
+  */
+ /*
+- * &pvr_apple_chip.write_out for the compute jobs completed so far, once
++ * Sequence number of the last job on @engine whose GPU execution and firmware
++ * retirement have both completed, ready for host write-out and fence signal.
++ */
++static u32 pvr_apple_engine_wb_done(struct pvr_apple *apple, enum pvr_apple_engine engine)
++{
++	u32 done = pvr_apple_engine_done(apple, engine);
++
++	if (engine == APPLE_ENGINE_FRAG && !apple->chip->engine_done) {
++		u32 retired = pvr_apple_frag_retired_seq(apple);
++
++		if ((s32)(retired - done) < 0)
++			done = retired;
++	}
++	return done;
++}
++
++/*
++ * &pvr_apple_chip.write_out for the jobs on @engine completed so far, once
+  * each: from the completion check before their fences signal, and before
+- * the next compute job starts.
++ * the next job starts.
+  */
+-static void pvr_apple_write_out(struct pvr_apple *apple)
++static void pvr_apple_write_out(struct pvr_apple *apple, enum pvr_apple_engine engine)
+ {
+ 	u32 done;
+ 	int err;
+ 
+ 	mutex_lock(&apple->wb_lock);
+-	done = pvr_apple_completed_seq(apple);
+-	if ((s32)(done - apple->wb_seq) > 0) {
++	done = pvr_apple_engine_wb_done(apple, engine);
++	if ((s32)(done - apple->wb_seq[engine]) > 0) {
+ 		err = apple->chip->write_out(apple);
+ 		if (err)
+ 			dev_warn_ratelimited(apple_dev(apple),
+-					     "write-out after compute job %u failed: %d\n", done, err);
+-		WRITE_ONCE(apple->wb_seq, done);
++					     "write-out after %s job %u failed: %d\n",
++					     engine == APPLE_ENGINE_FRAG ? "fragment" : "compute",
++					     done, err);
++		WRITE_ONCE(apple->wb_seq[engine], done);
+ 	}
+ 	mutex_unlock(&apple->wb_lock);
+ }
+@@ -1071,7 +1091,7 @@ static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_conte
+ 		goto out_unlock;
+ 	}
+ 	if (apple->chip->write_out)
+-		pvr_apple_write_out(apple);
++		pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
+ 	pvr_apple_switch_vm(apple, vm_ctx);
+ 	seq = ++apple->last_seq;
+ 	apple->chip->write_compute(apple, seq, stream, ctx_state);
+@@ -1581,29 +1601,22 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
+ 		pvr_apple_firmware_fault(apple);
+ 	if (atomic_xchg(&apple->fault_pending, 0))
+ 		pvr_apple_fault_pending(apple);
+-	if (apple->chip->write_out && !list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
+-		pvr_apple_write_out(apple);
++	if (apple->chip->write_out) {
++		if (!list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
++			pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
++		if (!list_empty_careful(&apple->pending[APPLE_ENGINE_FRAG]))
++			pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
++	}
+ 	spin_lock_irq(&apple->fence_lock);
+ 	now = ktime_get();
+ 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
+-		u32 done = pvr_apple_engine_done(apple, engine);
+-
+-		/*
+-		 * A fragment job's stamp comes before the firmware retires it, so
+-		 * its target may not be complete in memory yet for readers that
+-		 * do not go through the GPU, such as the display. Its fence also
+-		 * waits for the retirement stamp.
+-		 */
+-		if (engine == APPLE_ENGINE_FRAG && !apple->chip->engine_done) {
+-			u32 retired = pvr_apple_frag_retired_seq(apple);
++		u32 done = pvr_apple_engine_wb_done(apple, engine);
+ 
+-			if ((s32)(retired - done) < 0)
+-				done = retired;
+-		}
+-		/* a compute job's fence waits for its write-out */
+-		if (engine == APPLE_ENGINE_COMPUTE && apple->chip->write_out &&
+-		    (s32)(done - READ_ONCE(apple->wb_seq)) > 0)
+-			done = READ_ONCE(apple->wb_seq);
++		/* a compute or fragment job's fence waits for its write-out */
++		if ((engine == APPLE_ENGINE_COMPUTE || engine == APPLE_ENGINE_FRAG) &&
++		    apple->chip->write_out &&
++		    (s32)(done - READ_ONCE(apple->wb_seq[engine])) > 0)
++			done = READ_ONCE(apple->wb_seq[engine]);
+ 		list_for_each_entry_safe(fence, tmp, &apple->pending[engine], node) {
+ 			if ((s32)(done - (u32)fence->base.seqno) < 0)
+ 				break;
+@@ -2050,6 +2063,8 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
+ 	}
+ 	if (err)
+ 		goto out_unlock;
++	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM)
++		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
+ 	/*
+ 	 * A fragment job without its geometry job crashes the firmware: its
+ 	 * Start3D loads a null free-list entry (fw 0x1703c -> 0x16634). That
+@@ -2256,9 +2271,12 @@ int pvr_apple_vm_init(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
+  */
+ static int pvr_apple_fw_start(struct pvr_apple *apple)
+ {
++	unsigned int i;
++
+ 	apple->vm_root = pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx);
+ 	apple->last_seq = 0;
+-	WRITE_ONCE(apple->wb_seq, 0);
++	for (i = 0; i < APPLE_ENGINES; i++)
++		WRITE_ONCE(apple->wb_seq[i], 0);
+ 	apple->ta_seq = 0;
+ 	apple->frag_seq = 0;
+ 	apple->frag_events = 0;
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 3cd93116f..0a734f0fd 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -166,6 +166,54 @@ struct pvr_apple_g5p_cmd_compute {
+ 	struct pvr_apple_g5p_compute_regs g5p;
+ };
+ 
++/*
++ * Apple A11 (T8015, G10P): geometry registers of StartTA beyond the Rogue
++ * command, the HWRT dataset and the free list
++ * (PVR_STREAM_EXTHDR_TYPE_GEOM_G10P).
++ */
++struct pvr_apple_g10p_geom_regs {
++	u64 wclamp;			/* regs64[1]: W-clamp pair */
++	u64 tile_mode;			/* regs64[4]: tile mode (0xa000: 32x32, 1 sample) */
++	u64 sample_pos;			/* regs64[5]: sample positions (0x88) */
++	u64 ctx_state[2];		/* regs64[6..7]: context state buffers */
++	u64 vdm_call_stack;		/* regs64[9]: VDM call stack */
++	u64 units[3];			/* cmd +0x88: per-unit buffers (addr | size<<1 | 1) */
++	u64 fl_buf[2];			/* free list +0x38 / +0x58 scratch buffers */
++	u64 r64_0;			/* regs64[0] */
++	u64 r64_8;			/* regs64[8] */
++	u32 r_10130;			/* regs32[1] */
++	u32 padding;
++};
++
++struct pvr_apple_g10p_cmd_geom {
++	struct rogue_fwif_cmd_geom cmd;
++	struct pvr_apple_g10p_geom_regs g10p;
++};
++
++/*
++ * Apple A11 (T8015, G10P): fragment registers of Start3D beyond the Rogue
++ * command and the HWRT dataset (PVR_STREAM_EXTHDR_TYPE_FRAG_G10P).
++ */
++struct pvr_apple_g10p_frag_regs {
++	u64 tile_mode;			/* f64[0] (0x10008): tile mode (0xa000: 32x32) */
++	u64 bg[2];			/* f64[1..2] (0x15368/0x15370): background header, ESL */
++	u64 sample_pos;			/* f64[3] (0x10018): sample positions (0x88) */
++	u64 r_15048;			/* f64[8] (0x15048): render target height<<32 | width */
++	u64 r_15328[4];			/* f64[12..15] (0x15328..0x15340) */
++	u64 isp_rgn;			/* f64[17] (0x16048): (5 * mx * my) >> 2 */
++	u64 r_10038;			/* f64[18] (0x10038) */
++	u64 units[3];			/* cmd +0x100: per-unit buffers */
++	u32 eot[2];			/* f32[0..1] (0x15378/0x15380): end-of-tile header, ESL */
++	u32 line[6];			/* f32[2..7] (0x15120..0x15148): line rasterization */
++	u32 tib;			/* f32[9] (0x11f70): tilebuffer size units */
++	u32 r_15358;			/* f32[12] (0x15358): kext constant (0x1f) */
++};
++
++struct pvr_apple_g10p_cmd_frag {
++	struct rogue_fwif_cmd_frag cmd;
++	struct pvr_apple_g10p_frag_regs g10p;
++};
++
+ /* The ioctls whose time debugfs apple_jobs shows (pvr_apple_ioctl_time()) */
+ enum pvr_apple_ioctl {
+ 	APPLE_IOCTL_CREATE_BO,
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_chip.h b/drivers/gpu/drm/imagination/pvr_apple_chip.h
+index f248551cf..25b361d8a 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_chip.h
++++ b/drivers/gpu/drm/imagination/pvr_apple_chip.h
+@@ -111,7 +111,7 @@ struct pvr_apple {
+ 
+ 	struct mutex submit_lock;	/* job slots, rings, producer index, GPU VM */
+ 	struct mutex wb_lock;		/* &pvr_apple_chip.write_out and wb_seq */
+-	u32 wb_seq;			/* compute jobs written out, up to this stamp */
++	u32 wb_seq[APPLE_ENGINES];	/* compute/fragment jobs written out, up to this stamp */
+ 	u32 last_seq;			/* last submitted compute job */
+ 	u32 ta_seq;			/* last submitted geometry job */
+ 	u32 frag_seq;			/* last submitted fragment job */
+@@ -351,9 +351,10 @@ struct pvr_apple {
+  * @switch_vm: Load page-table root @root for GPU context 0, in place of the
+  *	&pvr_apple_layout.mmu_root and MMU_CBASE writes; the GPU is idle and
+  *	submit_lock held. The generation bump stays generic. Optional.
+- * @write_out: Make the stores of the compute jobs completed so far visible
+- *	to the host, before their fences signal. Sleeps; no compute job runs
+- *	(a chip with it keeps one compute job in flight). Optional.
++ * @write_out: Make the stores of completed compute and fragment jobs visible
++ *	to the host, before their fences signal. Sleeps; no job runs on the
++ *	flushed engine during it (a chip with it keeps one compute job in
++ *	flight, and fragment jobs are serialized per scene). Optional.
+  *
+  * A chip with neither @write_compute nor @submit takes no jobs: its firmware
+  * is started and stopped, no context is created on it
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.c b/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.c
+index 4a2fab04a..06fe66ecf 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.c
++++ b/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.c
+@@ -92,7 +92,7 @@
+ #define HEAP_CDM_REGS		0x69000u
+ #define HEAP_CTX_STATE		0x6a000u	/* context store/load state */
+ #define HEAP_UNIT_SHARED	0x6b000u	/* shared unit states (CDM) */
+-#define HEAP_GEOM_FRAG		0x6c000u	/* left for the geometry and fragment queues */
++#define HEAP_GEOM_FRAG		0x6c000u	/* geometry (engine 0) and fragment (engine 1) queues */
+ #define HEAP_CP_POOL		0x84000u	/* compute scheduling entries, 128 x 44 bytes */
+ #define HEAP_IO_RAM		0x320000u	/* RAM behind unused I/O table entries */
+ #define HEAP_MMU_CTX		0x88000u	/* T+0x914c: per-context GPU page-table root PAs (u64) */
+@@ -204,6 +204,7 @@ static_assert(HEAP_CTX_STATE + 0x1000u <= HEAP_UNIT_SHARED,	"context state overr
+ static_assert(HEAP_UNIT_SHARED + 0x1000u <= HEAP_GEOM_FRAG,	"shared unit states overrun the geometry and fragment space");
+ static_assert(HEAP_GEOM_FRAG + HEAP_GEOM_FRAG_SIZE <= HEAP_CP_POOL,	"geometry and fragment space overruns the compute pool");
+ static_assert(HEAP_CP_POOL + HEAP_CP_POOL_SIZE <= HEAP_MMU_CTX,	"compute pool overruns the page-table roots");
++static_assert(HEAP_MMU_CTX + 0x1000u <= HEAP_END,		"MMU contexts overrun the heap end");
+ static_assert(HEAP_END <= HEAP_IO_RAM,			"heap end overruns the IO RAM");
+ static_assert(HEAP_IO_RAM + 7 * 0x20000 <= PVR_APPLE_G10P_HEAP_SIZE,	"IO RAM overruns the heap");
+ static_assert(PVR_APPLE_G10P_HEAP_SIZE >> 12 <= 0xffff,		"heap needs more than u16 pages");
+@@ -627,6 +628,309 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
+ 	write_work_entry(heap, work, 2, HEAP_QUEUE, seq % RING_ENTRIES, 0);
+ }
+ 
++/*
++ * Per-engine render region inside HEAP_GEOM_FRAG: engine 0 is geometry (TA),
++ * engine 1 is fragment (3D). Each gets its own queue, command ring, pool,
++ * command and microsequence pages, context state and channel block; fragment
++ * jobs reference engine 0's PM slot and free list.
++ */
++#define R_QUEUE			0x0000u
++#define R_QSTATE		0x1000u
++#define R_CMDRING		0x2000u
++#define R_POOL			0x3000u		/* 128 x 44 bytes */
++#define R_CMD			0x5000u
++#define R_USEQ			0x6000u
++#define R_PM_SLOT		0x7000u
++#define R_FREE_LIST		0x7400u
++#define R_CTX			0x7800u		/* context state; its idle word at +0x100 */
++#define R_CHANNEL		0x7c00u
++#define R_SIZE			0x8000u
++
++static_assert(2 * R_SIZE <= HEAP_GEOM_FRAG_SIZE, "render queues overrun their region");
++
++#define SKU_START_TA		0x22u		/* 0x60 bytes */
++#define SKU_WAIT_TA		0x801u		/* opcode 1, event 8 << 8 */
++#define SKU_FINALIZE_TA		0x23u		/* 0x34 bytes */
++#define SKU_START_3D		0x24u		/* 0x74 bytes */
++#define SKU_WAIT_3D		0x201u		/* opcode 1, event 2 << 8 */
++#define SKU_FINALIZE_3D		0x25u		/* 0x48 bytes */
++
++static inline u32 render_base(unsigned int engine)
++{
++	return HEAP_GEOM_FRAG + engine * R_SIZE;
++}
++
++/* STAMP0 (retirement) / STAMP1 (finalize) for render engine 0 (TA) or 1 (3D) */
++static inline u32 render_stamp(unsigned int engine, unsigned int which)
++{
++	return HEAP_STAMP + 0x10 * (engine + 1) + (which ? 0 : 4);
++}
++
++static void build_render_queue(u8 *heap, unsigned int engine)
++{
++	u32 b = render_base(engine), q = b + R_QUEUE, ctx = b + R_CTX;
++
++	wr32(heap, q + 0x00, fw_va(b + R_QSTATE));
++	wr32(heap, q + 0x04, fw_va(b + R_CMDRING));
++	wr32(heap, q + 0x0c, fw_va(b + R_POOL));
++	wr32(heap, q + 0x44, 1);			/* hardware unit mask */
++	wr32(heap, q + QUEUE_RUN, fw_va(q + QUEUE_RUN_BLOCK));
++	init_queue_lists(heap, q);
++	wr32(heap, b + R_QSTATE + 0x50, 256);
++
++	/*
++	 * Context state lives across jobs (like HEAP_CTX_STATE for compute) so
++	 * the firmware's context-list retirement never sees a zeroed node.
++	 */
++	wr32(heap, ctx + CTX_IDLE_PTR, fw_va(ctx + CTX_IDLE_WORD));
++	wr32(heap, ctx + CTX_ID, 1);
++	wr32(heap, ctx + CTX_IDLE_VALUE, 0);
++	wr32(heap, ctx + CTX_IDLE_WORD, 0);
++	wr64(heap, ctx + CTX_CANCEL, ~0ull);
++}
++
++/* Geometry (TA) queue on work ring 0, command type 0 */
++void pvr_apple_g10p_build_ta(u8 *heap)
++{
++	build_render_queue(heap, 0);
++}
++
++/*
++ * Queue geometry job @seq: StartTA (0x22), wait (0x801), FinalizeTA (0x23),
++ * End, followed on the command ring by a type-5 free-list bind object.
++ * Each geometry job consumes two entries in R_CMDRING (the command and the
++ * bind object), so the command-ring head advances by two per job.
++ */
++void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_ta_job *job)
++{
++	u32 b = render_base(0), cmd = b + R_CMD, useq = b + R_USEQ, u = useq;
++	u32 slot = b + R_PM_SLOT, fl = b + R_FREE_LIST, ctx = b + R_CTX, chan = b + R_CHANNEL;
++	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(0, 0)), st1 = fw_va(render_stamp(0, 1));
++	u32 work = ring_entries(0) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
++	u32 cidx = (2 * (seq - 1)) % RING_ENTRIES;
++	u32 obj = cmd + 0xc00;
++	u32 end_at;
++	unsigned int i;
++
++	memset(heap + cmd, 0, 0x1000);
++	memset(heap + useq, 0, 0x1000);
++	memset(heap + slot, 0, 0x400);
++	memset(heap + fl, 0, 0x400);
++	memset(heap + chan, 0, 0x400);
++
++	/* Parameter-manager slot: macrotile list, macrotile array, VHEAP table */
++	wr64(heap, slot + 0xa0, job->mlist);
++	wr64(heap, slot + 0xa8, job->mtile_array);
++	wr64(heap, slot + 0xb0, job->vheap_table);
++	wr32(heap, slot + 0xb8, 0);
++	/* Block the retire path reads +0x20 of and clears (fw 0x3522) */
++	wr32(heap, slot + 0xbc, fw_va(slot + 0x300));
++
++	/*
++	 * Free list (fw 0x17be0): full pre-populated stack, no grow pending
++	 * (+0x30 == PM state +4 == 0). *(fl +0x60) != fl +0 selects the plain
++	 * clear-state path on retirement (fw 0x3422).
++	 */
++	wr64(heap, fl + 0x1c, job->free_list);
++	wr32(heap, fl + 0x24, job->free_list_pages * 4);
++	wr32(heap, fl + 0x28, 0);
++	wr32(heap, fl + 0x2c, job->free_list_pages / 32);
++	wr32(heap, fl + 0x30, 0);
++	wr64(heap, fl + 0x38, job->fl_buf[0]);
++	wr32(heap, fl + 0x40, fw_va(fl + 0x200));
++	wr32(heap, fl + 0x44, job->free_list_pages - 1);
++	wr32(heap, fl + 0x50, fw_va(fl + 0x240));
++	wr32(heap, fl + 0x54, 0x20000);
++	wr64(heap, fl + 0x58, job->fl_buf[1]);
++	wr32(heap, fl + 0x60, fw_va(fl + 0x100));
++	wr32(heap, fl + 0x100, 1);
++
++	/* Command: type 0 (geometry), registers inline at +0x30 / +0x88 / +0x3b4 */
++	wr32(heap, cmd + 0x000, 0);
++	wr64(heap, cmd + 0x004, seq);
++	wr32(heap, cmd + 0x00c, 0);			/* context id */
++	wr32(heap, cmd + 0x014, fw_va(ctx));
++	wr32(heap, cmd + 0x020, fw_va(fl));
++	wr32(heap, cmd + 0x024, fw_va(slot));
++	for (i = 0; i < 11; i++)
++		wr64(heap, cmd + 0x30 + 8 * i, job->regs64[i]);
++	for (i = 0; i < 3; i++)
++		wr64(heap, cmd + 0x88 + 8 * i, job->units[i]);
++	for (i = 0; i < 8; i++)
++		wr32(heap, cmd + 0x3b4 + 4 * i, job->regs32[i]);
++	wr32(heap, cmd + 0x464, fw_va(useq));
++	wr32(heap, cmd + 0x548, st0);
++	wr32(heap, cmd + 0x54c, st1);
++	wr32(heap, cmd + 0x550, seq);			/* token */
++	heap[cmd + 0x554] = 0;				/* slot */
++
++	/* StartTA (0x60 bytes) */
++	wr32(heap, u + 0x00, SKU_START_TA);
++	wr32(heap, u + 0x04, c + 0x3b4);
++	wr32(heap, u + 0x08, c + 0x30);
++	wr32(heap, u + 0x0c, fw_va(fl));
++	wr32(heap, u + 0x10, fw_va(slot));
++	wr32(heap, u + 0x14, fw_va(HEAP_UNIT_STATE_0) + 4);
++	wr32(heap, u + 0x18, fw_va(chan));
++	wr32(heap, u + 0x1c, 0);			/* context id */
++	wr32(heap, u + 0x34, 0);
++	wr32(heap, u + 0x3c, c + 0x474);
++	wr32(heap, u + 0x40, c + 0x56c);
++	wr64(heap, u + 0x50, seq);
++	wr32(heap, u + 0x58, fw_va(ctx) + CTX_CANCEL);
++	u += 0x60;
++
++	/* Wait: TA */
++	wr32(heap, u, SKU_WAIT_TA);
++	u += 4;
++
++	/* FinalizeTA (0x34 bytes) */
++	end_at = u + 0x34;
++	wr32(heap, u + 0x00, SKU_FINALIZE_TA);
++	wr32(heap, u + 0x04, fw_va(slot));
++	wr32(heap, u + 0x08, fw_va(fl));
++	wr32(heap, u + 0x0c, fw_va(HEAP_UNIT_STATE_0) + 4);
++	wr32(heap, u + 0x10, fw_va(chan));
++	wr32(heap, u + 0x14, 0);
++	wr32(heap, u + 0x1c, c + 0x474);
++	wr32(heap, u + 0x28, st1);
++	wr32(heap, u + 0x2c, seq);
++	wr32(heap, u + 0x30, fw_va(end_at));
++	u += 0x34;
++
++	wr32(heap, u, SKU_END);
++	u += 4;
++	wr32(heap, cmd + 0x468, (u - useq + 63) & ~63u);
++
++	/*
++	 * Type-5 object (bind free list to PM, fw 0xc574 -> 0x17be0) follows
++	 * the geometry command on R_CMDRING: {5, GPU MMU ctx, fl+8 val, fl, token}.
++	 */
++	wr32(heap, obj + 0x00, 5);
++	wr32(heap, obj + 0x04, 0);
++	wr32(heap, obj + 0x08, 0);
++	wr32(heap, obj + 0x0c, fw_va(fl));
++	wr32(heap, obj + 0x10, seq);
++
++	wr32(heap, b + R_CMDRING + 4 * cidx, c);
++	wr32(heap, b + R_CMDRING + 4 * ((cidx + 1) % RING_ENTRIES), fw_va(obj));
++	write_work_entry(heap, work, 0, b + R_QUEUE, (cidx + 2) % RING_ENTRIES, 0);
++}
++
++/* Fragment (3D) queue on work ring 1, command type 1 */
++void pvr_apple_g10p_build_3d(u8 *heap)
++{
++	build_render_queue(heap, 1);
++}
++
++/*
++ * Queue fragment job @seq on the geometry engine's parameter-manager slot and
++ * free list: Start3D (0x24), wait (0x201), Finalize3D (0x25), End. Finalize
++ * writes @seq to the fragment stamp (HEAP_STAMP + 0x20); retirement writes the
++ * token to the retirement stamp (HEAP_STAMP + 0x24) after unregistering the
++ * free list.
++ */
++void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_3d_job *job)
++{
++	u32 b = render_base(1), cmd = b + R_CMD, useq = b + R_USEQ, u = useq;
++	u32 ctx = b + R_CTX, chan = b + R_CHANNEL;
++	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(1, 0)), st1 = fw_va(render_stamp(1, 1));
++	u32 slot = fw_va(render_base(0) + R_PM_SLOT), fl = fw_va(render_base(0) + R_FREE_LIST);
++	u32 units = fw_va(HEAP_UNIT_STATE_1) + 8;
++	u32 work = ring_entries(1) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
++	u32 end_at;
++	unsigned int i;
++
++	memset(heap + cmd, 0, 0x1000);
++	memset(heap + useq, 0, 0x1000);
++	memset(heap + b + R_PM_SLOT, 0, 0x400);
++	memset(heap + chan, 0, 0x400);
++
++	/* Command: type 1 (fragment), registers inline at +0x68 / +0x100 / +0x3b0 */
++	wr32(heap, cmd + 0x000, 1);
++	wr64(heap, cmd + 0x004, seq);
++	wr32(heap, cmd + 0x00c, 0);			/* context id */
++	wr32(heap, cmd + 0x014, fw_va(useq));
++	wr32(heap, cmd + 0x01c, fw_va(ctx));
++	wr32(heap, cmd + 0x020, fl);
++	wr32(heap, cmd + 0x024, slot);
++	for (i = 0; i < 19; i++)
++		wr64(heap, cmd + 0x68 + 8 * i, job->regs64[i]);
++	for (i = 0; i < 3; i++)
++		wr64(heap, cmd + 0x100 + 8 * i, job->units[i]);
++	for (i = 0; i < 15; i++)
++		wr32(heap, cmd + 0x3b0 + 4 * i, job->regs32[i]);
++	wr32(heap, cmd + 0x89c, st0);
++	wr32(heap, cmd + 0x8a0, st1);
++	wr32(heap, cmd + 0x8a4, seq);			/* token */
++	heap[cmd + 0x8a8] = 0;				/* slot */
++	wr32(heap, cmd + 0x8b4, seq);
++
++	/* Start3D (0x74 bytes) */
++	wr32(heap, u + 0x00, SKU_START_3D);
++	wr32(heap, u + 0x04, c + 0x3b0);
++	wr32(heap, u + 0x08, c + 0x68);
++	wr32(heap, u + 0x0c, slot);
++	wr32(heap, u + 0x10, units);
++	wr32(heap, u + 0x14, c + 0x860);
++	wr32(heap, u + 0x18, c + 0x864);
++	wr32(heap, u + 0x1c, c + 0x890);
++	wr32(heap, u + 0x20, fw_va(chan));
++	wr32(heap, u + 0x24, c);
++	wr32(heap, u + 0x28, 0);			/* context id */
++	wr32(heap, u + 0x48, c + 0x748);
++	wr32(heap, u + 0x4c, c + 0x8c0);
++	wr32(heap, u + 0x64, seq);
++	wr64(heap, u + 0x68, seq);
++	wr32(heap, u + 0x70, fw_va(ctx) + CTX_CANCEL);
++	u += 0x74;
++
++	/* Wait: 3D */
++	wr32(heap, u, SKU_WAIT_3D);
++	u += 4;
++
++	/* Finalize3D (0x48 bytes) */
++	end_at = u + 0x48;
++	wr32(heap, u + 0x00, SKU_FINALIZE_3D);
++	wr32(heap, u + 0x04, seq);
++	wr32(heap, u + 0x08, st1);
++	wr32(heap, u + 0x0c, seq);
++	wr32(heap, u + 0x10, slot);
++	wr32(heap, u + 0x14, fw_va(b + R_PM_SLOT + 0x200));	/* counter */
++	wr32(heap, u + 0x18, 1);
++	wr32(heap, u + 0x1c, units);
++	wr32(heap, u + 0x20, c + 0x890);
++	wr32(heap, u + 0x24, c + 0x860);
++	wr32(heap, u + 0x28, fw_va(chan));
++	wr32(heap, u + 0x2c, c);
++	wr32(heap, u + 0x30, 0);
++	wr32(heap, u + 0x34, c + 0x8c0);
++	wr32(heap, u + 0x44, fw_va(end_at));
++	u += 0x48;
++
++	wr32(heap, u, SKU_END);
++	u += 4;
++	wr32(heap, cmd + 0x018, (u - useq + 63) & ~63u);
++
++	wr32(heap, b + R_CMDRING + 4 * ((seq - 1) % RING_ENTRIES), c);
++	write_work_entry(heap, work, 1, b + R_QUEUE, seq % RING_ENTRIES, 0);
++}
++
++/*
++ * The producer index of a work ring after job @seq: ring indices wrap at the
++ * ring size (the firmware's own indices do), sequence numbers do not.
++ */
++u32 pvr_apple_g10p_ring_index(u32 seq)
++{
++	return seq % RING_ENTRIES;
++}
++
++/* Work ring @ring's object: consumer at +0x00, sync at +0x10, producer at +0x20 */
++u32 pvr_apple_g10p_ring_indices_offset(unsigned int ring)
++{
++	return ring_object(ring);
++}
++
+ /*
+  * The firmware's event ring: it posts an event per completion at the
+  * producer index (+0x20) and spins while the ring is full, i.e. while its
+@@ -660,12 +964,17 @@ u32 pvr_apple_g10p_fault_record(void)
+ 
+ u32 pvr_apple_g10p_3d_stamp_offset(void)
+ {
+-	return HEAP_STAMP + 0x20;
++	return render_stamp(1, 1);
++}
++
++u32 pvr_apple_g10p_3d_retired_offset(void)
++{
++	return render_stamp(1, 0);
+ }
+ 
+ u32 pvr_apple_g10p_ta_stamp_offset(void)
+ {
+-	return HEAP_STAMP + 0x10;
++	return render_stamp(0, 0);
+ }
+ 
+ /*
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.h b/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.h
+index 6b2a1cf09..6f78c4d64 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.h
++++ b/drivers/gpu/drm/imagination/pvr_apple_g10p_layout.h
+@@ -39,9 +39,33 @@ void pvr_apple_g10p_build(u8 *win, u64 win_pa, u8 *heap, u64 heap_pa, u64 gpu_ro
+  */
+ #define PVR_APPLE_G10P_CODE_BASE	0x2c00000000ull
+ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_state);
+-/* Completion stamps of the geometry and fragment engines, which take no jobs yet */
++/* A geometry (TA) job; see pvr_apple_g10p_write_ta_job() */
++struct pvr_apple_g10p_ta_job {
++	u32 regs32[8];		/* cmd +0x3b4: TE_PSG, 0x10130, PPP_CTRL, PPP_SCREEN, TE_SCREEN, MTILE1/2, stride */
++	u64 regs64[11];		/* cmd +0x30: r64_0, wclamp, rgn_hdr, tpc, tile_mode, sample_pos, ctx[2], r64_8, call_stack, vdm_base */
++	u64 units[3];		/* cmd +0x88: per-unit buffers */
++	u64 free_list;		/* GPU address of the free stack (u32 page numbers) */
++	u32 free_list_pages;
++	u64 fl_buf[2];		/* free list +0x38 / +0x58 scratch buffers */
++	u64 mlist, mtile_array, vheap_table;
++};
++
++void pvr_apple_g10p_build_ta(u8 *heap);
++void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_ta_job *job);
+ u32 pvr_apple_g10p_ta_stamp_offset(void);
++
++/* A fragment (3D) job; see pvr_apple_g10p_write_3d_job() */
++struct pvr_apple_g10p_3d_job {
++	u32 regs32[15];		/* cmd +0x3b0: EOT[2], line[6], mtile_size, tib, bgdepth, bgvals, 0x15358, 0, 0 */
++	u64 regs64[19];		/* cmd +0x68: tile_mode, bg[2], sample_pos, scissor, dbias, oclqry, zlsctl, 0x15048, zls, rgn, sls, 0x15328[4], mtile, isp_rgn, 0x10038 */
++	u64 units[3];		/* cmd +0x100: per-unit buffers */
++};
++
++void pvr_apple_g10p_build_3d(u8 *heap);
++void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_3d_job *job);
++u32 pvr_apple_g10p_ring_indices_offset(unsigned int ring);
+ u32 pvr_apple_g10p_3d_stamp_offset(void);
++u32 pvr_apple_g10p_3d_retired_offset(void);
+ /* Heap offset of the context-0 GPU page-table root pair, P+0x162c/+0x1630 */
+ u32 pvr_apple_g10p_mmu_root_offset(void);
+ void pvr_apple_g10p_set_root(u8 *heap, u64 root);
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_t8015.c b/drivers/gpu/drm/imagination/pvr_apple_t8015.c
+index f6a06f4c7..c14b7355d 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_t8015.c
++++ b/drivers/gpu/drm/imagination/pvr_apple_t8015.c
+@@ -10,8 +10,7 @@
+  * domain, which stays on by itself (auto-enable): every boot pulses it.
+  *
+  * The init data (pvr_apple_g10p_layout.c) follow the G10P firmware, not the
+- * A10's. It runs compute jobs from any VM; geometry and fragment jobs are
+- * not written yet.
++ * A10's. It runs compute, geometry and fragment jobs from any VM.
+  *
+  * Messages, AGX endpoints:
+  *   0x20  init: 0x81 << 48 | physical address of the init page
+@@ -23,8 +22,12 @@
+ #include "pvr_apple_g10p_layout.h"
+ #include "pvr_context.h"
+ #include "pvr_device.h"
++#include "pvr_free_list.h"
++#include "pvr_hwrt.h"
+ #include "pvr_job.h"
+ #include "pvr_rogue_cr_defs.h"
++#include "pvr_rogue_fwif_stream.h"
++#include "pvr_stream_defs.h"
+ #include "pvr_vm.h"
+ 
+ #include <linux/delay.h>
+@@ -224,14 +227,18 @@ static int pvr_apple_t8015_init(struct pvr_apple *apple)
+ 		return dev_err_probe(dev, PTR_ERR(t->rtk), "RTKit init failed\n");
+ 
+ 	/*
+-	 * Compute only. The geometry and fragment stamps are where the G10P
+-	 * layout puts them, so that reading them sees 0, not heap word 0.
+ 	 * A new page-table root goes through pvr_apple_t8015_switch_vm().
++	 * Fragment completion waits on both the Finalize3D stamp and the
++	 * retirement stamp (after free-list unregister).
+ 	 */
+ 	layout->stamp[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_stamp_offset();
+ 	layout->stamp[APPLE_ENGINE_GEOM] = pvr_apple_g10p_ta_stamp_offset();
+ 	layout->stamp[APPLE_ENGINE_FRAG] = pvr_apple_g10p_3d_stamp_offset();
+ 	layout->producer[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_compute_producer();
++	layout->producer[APPLE_ENGINE_GEOM] = pvr_apple_g10p_ring_indices_offset(0) + 0x20;
++	layout->producer[APPLE_ENGINE_FRAG] = pvr_apple_g10p_ring_indices_offset(1) + 0x20;
++	layout->frag_ring = pvr_apple_g10p_ring_indices_offset(1);
++	layout->frag_retired = pvr_apple_g10p_3d_retired_offset();
+ 	layout->mmu_root = pvr_apple_g10p_mmu_root_offset();
+ 	layout->mmu_gen = pvr_apple_g10p_mmu_gen_offset();
+ 	/*
+@@ -317,8 +324,9 @@ static int pvr_apple_t8015_start(struct pvr_apple *apple)
+ 
+ 	memset(t->win + init, 0, PVR_APPLE_G10P_WINDOW_ALLOC - init);
+ 	memset(apple->heap, 0, PVR_APPLE_G10P_HEAP_SIZE);
+-	/* No geometry or fragment queues yet: their G10P layout is unverified */
+ 	pvr_apple_g10p_build(t->win, t->win_dma, apple->heap, t->heap_dma, apple->vm_root);
++	pvr_apple_g10p_build_ta(apple->heap);
++	pvr_apple_g10p_build_3d(apple->heap);
+ 	wmb();
+ 
+ 	err = apple_rtkit_send_message(t->rtk, APPLE_EP_AGX_INIT,
+@@ -410,12 +418,117 @@ static int pvr_apple_t8015_read_gpu_id(struct pvr_apple *apple, struct pvr_gpu_i
+ 	return 0;
+ }
+ 
++union pvr_apple_t8015_render_job {
++	struct pvr_apple_g10p_ta_job ta;
++	struct pvr_apple_g10p_3d_job frag;
++};
++
+ static void pvr_apple_t8015_write_compute(struct pvr_apple *apple, u32 seq, u64 stream,
+ 					  u64 ctx_state)
+ {
+ 	pvr_apple_g10p_write_compute_job(apple->heap, seq, stream, ctx_state);
+ }
+ 
++/* StartTA's register blocks from the Rogue geometry command, HWRT dataset and G10P extension */
++static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
++{
++	union pvr_apple_t8015_render_job *render = hw;
++	struct pvr_apple_g10p_ta_job *ta = &render->ta;
++	const struct pvr_apple_g10p_cmd_geom *cmd = job->cmd;
++	const struct pvr_apple_g10p_geom_regs *g10p = &cmd->g10p;
++	struct pvr_hwrt_data *hwrt = job->hwrt;
++	const struct pvr_hwrt_dataset *set = hwrt->hwrt_dataset;
++	const struct rogue_fwif_hwrtdata_common *common = &set->common;
++	struct pvr_free_list *fl = set->free_lists[0];
++	u64 offset;
++
++	memset(ta, 0, sizeof(*ta));
++	ta->regs32[0] = cmd->cmd.regs.te_psg;
++	ta->regs32[1] = g10p->r_10130;
++	ta->regs32[2] = cmd->cmd.regs.ppp_ctrl;
++	ta->regs32[3] = common->screen_pixel_max;
++	ta->regs32[4] = common->te_screen;
++	ta->regs32[5] = common->te_mtile1;
++	ta->regs32[6] = common->te_mtile2;
++	ta->regs32[7] = common->mtile_stride;
++
++	ta->regs64[0] = g10p->r64_0;
++	ta->regs64[1] = g10p->wclamp;
++	ta->regs64[2] = hwrt->data.rgn_header_dev_addr;
++	ta->regs64[3] = hwrt->data.tail_ptrs_dev_addr;
++	ta->regs64[4] = g10p->tile_mode;
++	ta->regs64[5] = g10p->sample_pos;
++	ta->regs64[6] = g10p->ctx_state[0];
++	ta->regs64[7] = g10p->ctx_state[1];
++	ta->regs64[8] = g10p->r64_8;
++	ta->regs64[9] = g10p->vdm_call_stack;
++	ta->regs64[10] = cmd->cmd.regs.vdm_ctrl_stream_base;
++	memcpy(ta->units, g10p->units, sizeof(ta->units));
++	memcpy(ta->fl_buf, g10p->fl_buf, sizeof(ta->fl_buf));
++
++	mutex_lock(&fl->lock);
++	offset = (u64)(fl->max_pages - fl->current_pages) * sizeof(u32);
++	ta->free_list = fl->free_list_gpu_addr + (offset & ~15ull);
++	ta->free_list_pages = fl->current_pages + (offset & 15) / sizeof(u32);
++	mutex_unlock(&fl->lock);
++	ta->mlist = hwrt->data.pm_mlist_dev_addr;
++	ta->mtile_array = hwrt->data.macrotile_array_dev_addr;
++	ta->vheap_table = hwrt->data.vheap_table_dev_addr;
++}
++
++/* Start3D's register blocks from the Rogue fragment command, HWRT dataset and G10P extension */
++static void pvr_apple_t8015_prepare_frag(void *hw, struct pvr_job *job)
++{
++	union pvr_apple_t8015_render_job *render = hw;
++	struct pvr_apple_g10p_3d_job *frag = &render->frag;
++	const struct pvr_apple_g10p_cmd_frag *cmd = job->cmd;
++	const struct rogue_fwif_frag_regs *regs = &cmd->cmd.regs;
++	const struct pvr_apple_g10p_frag_regs *g10p = &cmd->g10p;
++	struct pvr_hwrt_data *hwrt = job->hwrt;
++
++	memset(frag, 0, sizeof(*frag));
++	frag->regs32[0] = g10p->eot[0];
++	frag->regs32[1] = g10p->eot[1];
++	memcpy(&frag->regs32[2], g10p->line, sizeof(g10p->line));
++	frag->regs32[8] = hwrt->hwrt_dataset->common.isp_mtile_size;
++	frag->regs32[9] = g10p->tib;
++	frag->regs32[10] = regs->isp_bgobjdepth;
++	frag->regs32[11] = regs->isp_bgobjvals;
++	frag->regs32[12] = g10p->r_15358;
++
++	frag->regs64[0] = g10p->tile_mode;
++	frag->regs64[1] = g10p->bg[0];
++	frag->regs64[2] = g10p->bg[1];
++	frag->regs64[3] = g10p->sample_pos;
++	frag->regs64[4] = regs->isp_scissor_base;
++	frag->regs64[5] = regs->isp_dbias_base;
++	frag->regs64[6] = regs->isp_oclqry_base;
++	frag->regs64[7] = regs->isp_zlsctl;
++	frag->regs64[8] = g10p->r_15048;
++	frag->regs64[9] = regs->isp_zload_store_base;
++	frag->regs64[10] = hwrt->data.rgn_header_dev_addr;
++	frag->regs64[11] = regs->isp_stencil_load_store_base;
++	memcpy(&frag->regs64[12], g10p->r_15328, sizeof(g10p->r_15328));
++	frag->regs64[16] = hwrt->data.macrotile_array_dev_addr;
++	frag->regs64[17] = g10p->isp_rgn;
++	frag->regs64[18] = g10p->r_10038;
++	memcpy(frag->units, g10p->units, sizeof(frag->units));
++}
++
++static void pvr_apple_t8015_write_geom(struct pvr_apple *apple, u32 seq, const void *hw)
++{
++	const union pvr_apple_t8015_render_job *render = hw;
++
++	pvr_apple_g10p_write_ta_job(apple->heap, seq, &render->ta);
++}
++
++static void pvr_apple_t8015_write_frag(struct pvr_apple *apple, u32 seq, const void *hw)
++{
++	const union pvr_apple_t8015_render_job *render = hw;
++
++	pvr_apple_g10p_write_3d_job(apple->heap, seq, &render->frag);
++}
++
+ /*
+  * Log the MMU fault the GPU latched, if any, and the firmware's record of
+  * it. A faulting job does not finish; the firmware records the fault in
+@@ -452,14 +565,6 @@ static bool pvr_apple_t8015_fault_recorded(struct pvr_apple *apple)
+ 	return heap_read32(apple, pvr_apple_g10p_fault_record()) != 0;
+ }
+ 
+-/* Compute jobs only: the G10P geometry and fragment commands are not written yet */
+-static int pvr_apple_t8015_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
+-{
+-	if (job->type != DRM_PVR_JOB_TYPE_COMPUTE)
+-		return -EOPNOTSUPP;
+-	return 0;
+-}
+-
+ /* Fender in a running perf state, no transition: RGX may be accessed */
+ static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple)
+ {
+@@ -495,9 +600,9 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
+ }
+ 
+ /*
+- * The stores of a finished compute job are not in memory until the host
+- * sends cache command 0x40: wait for the status' bit 0, then 2 ms, as the
+- * data can land after it.
++ * The stores of a finished compute or fragment job are not in memory until
++ * the host sends cache command 0x40: wait for the status' bit 0, then 2 ms,
++ * as the data can land after it.
+  */
+ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
+ {
+@@ -519,6 +624,13 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
+ 	.fw_name = "apple/gfx-t8015.bin",
+ 	.perf_state_max = FENDER_PERF_STATE_MAX,
+ 	.compute_slots = PVR_APPLE_G10P_JOB_SLOTS,
++	.render_job_size = sizeof(union pvr_apple_t8015_render_job),
++	.geom_stream = &pvr_apple_g10p_cmd_geom_stream,
++	.frag_stream = &pvr_apple_g10p_cmd_frag_stream,
++	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G10P,
++	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_G10P_REGS,
++	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G10P,
++	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G10P_REGS,
+ 	.read_gpu_id = pvr_apple_t8015_read_gpu_id,
+ 	.init = pvr_apple_t8015_init,
+ 	.boot = pvr_apple_t8015_boot,
+@@ -528,7 +640,10 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
+ 	.restore_image = pvr_apple_t8015_restore_image,
+ 	.kick = pvr_apple_t8015_kick,
+ 	.write_compute = pvr_apple_t8015_write_compute,
+-	.prepare_job = pvr_apple_t8015_prepare_job,
++	.prepare_geom = pvr_apple_t8015_prepare_geom,
++	.prepare_frag = pvr_apple_t8015_prepare_frag,
++	.write_geom = pvr_apple_t8015_write_geom,
++	.write_frag = pvr_apple_t8015_write_frag,
+ 	.switch_vm = pvr_apple_t8015_switch_vm,
+ 	.write_out = pvr_apple_t8015_write_out,
+ 	.report_hang = pvr_apple_t8015_report_hang,
+diff --git a/drivers/gpu/drm/imagination/pvr_rogue_fwif_stream.h b/drivers/gpu/drm/imagination/pvr_rogue_fwif_stream.h
+index 0ff08fcb0..ea6b5dd30 100644
+--- a/drivers/gpu/drm/imagination/pvr_rogue_fwif_stream.h
++++ b/drivers/gpu/drm/imagination/pvr_rogue_fwif_stream.h
+@@ -78,6 +78,17 @@
+ 
+ #define PVR_STREAM_EXTHDR_GEOM_G5P_VALID PVR_STREAM_EXTHDR_GEOM_G5P_REGS
+ 
++/*
++ * Stream extension header - Geometry, Apple A11 (G10P): the StartTA registers
++ * beyond the Rogue command, HWRT dataset and free list
++ * (struct pvr_apple_g10p_geom_regs). Required on the A11.
++ */
++#define PVR_STREAM_EXTHDR_TYPE_GEOM_G10P 3U
++
++#define PVR_STREAM_EXTHDR_GEOM_G10P_REGS BIT(0U)
++
++#define PVR_STREAM_EXTHDR_GEOM_G10P_VALID PVR_STREAM_EXTHDR_GEOM_G10P_REGS
++
+ /*
+  * Stream extension header - Fragment 0
+  */
+@@ -108,6 +119,17 @@
+ 
+ #define PVR_STREAM_EXTHDR_FRAG_G5P_VALID PVR_STREAM_EXTHDR_FRAG_G5P_REGS
+ 
++/*
++ * Stream extension header - Fragment, Apple A11 (G10P): the Start3D registers
++ * beyond the Rogue command and HWRT dataset
++ * (struct pvr_apple_g10p_frag_regs). Required on the A11.
++ */
++#define PVR_STREAM_EXTHDR_TYPE_FRAG_G10P 3U
++
++#define PVR_STREAM_EXTHDR_FRAG_G10P_REGS BIT(0U)
++
++#define PVR_STREAM_EXTHDR_FRAG_G10P_VALID PVR_STREAM_EXTHDR_FRAG_G10P_REGS
++
+ /*
+  * Stream extension header - Compute 0
+  */
+diff --git a/drivers/gpu/drm/imagination/pvr_stream_defs.c b/drivers/gpu/drm/imagination/pvr_stream_defs.c
+index 927174183..e3c3889f1 100644
+--- a/drivers/gpu/drm/imagination/pvr_stream_defs.c
++++ b/drivers/gpu/drm/imagination/pvr_stream_defs.c
+@@ -584,3 +584,102 @@ const struct pvr_stream_cmd_defs pvr_apple_g5p_cmd_compute_stream = {
+ 
+ 	.dest_size = sizeof(struct pvr_apple_g5p_cmd_compute),
+ };
++
++/*
++ * Apple A11 (T8015, G10P): the Rogue geometry and fragment commands followed
++ * by the StartTA / Start3D registers that the Rogue command and HWRT dataset
++ * do not carry.
++ */
++static const struct pvr_stream_def pvr_apple_g10p_geom_regs_stream[] = {
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.wclamp, 64),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.tile_mode, 64),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.sample_pos, 64),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_geom, g10p.ctx_state),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.vdm_call_stack, 64),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_geom, g10p.units),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_geom, g10p.fl_buf),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.r64_0, 64),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.r64_8, 64),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.r_10130, 32),
++};
++
++static const struct pvr_stream_ext_def pvr_apple_g10p_geom_ext_streams[] = {
++	{
++		.stream = pvr_apple_g10p_geom_regs_stream,
++		.stream_len = ARRAY_SIZE(pvr_apple_g10p_geom_regs_stream),
++		.header_mask = PVR_STREAM_EXTHDR_GEOM_G10P_REGS,
++	},
++};
++
++static const struct pvr_stream_ext_header pvr_apple_g10p_geom_ext_headers[] = {
++	[PVR_STREAM_EXTHDR_TYPE_GEOM0] = {
++		.ext_streams = cmd_geom_ext_streams_0,
++		.ext_streams_num = ARRAY_SIZE(cmd_geom_ext_streams_0),
++		.valid_mask = PVR_STREAM_EXTHDR_GEOM0_VALID,
++	},
++	[PVR_STREAM_EXTHDR_TYPE_GEOM_G10P] = {
++		.ext_streams = pvr_apple_g10p_geom_ext_streams,
++		.ext_streams_num = ARRAY_SIZE(pvr_apple_g10p_geom_ext_streams),
++		.valid_mask = PVR_STREAM_EXTHDR_GEOM_G10P_VALID,
++	},
++};
++
++const struct pvr_stream_cmd_defs pvr_apple_g10p_cmd_geom_stream = {
++	.type = PVR_STREAM_TYPE_GEOM,
++
++	.main_stream = rogue_fwif_cmd_geom_stream,
++	.main_stream_len = ARRAY_SIZE(rogue_fwif_cmd_geom_stream),
++
++	.ext_nr_headers = ARRAY_SIZE(pvr_apple_g10p_geom_ext_headers),
++	.ext_headers = pvr_apple_g10p_geom_ext_headers,
++
++	.dest_size = sizeof(struct pvr_apple_g10p_cmd_geom),
++};
++
++static const struct pvr_stream_def pvr_apple_g10p_frag_regs_stream[] = {
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.tile_mode, 64),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.bg),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.sample_pos, 64),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.r_15048, 64),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.r_15328),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.isp_rgn, 64),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.r_10038, 64),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.units),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.eot),
++	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.line),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.tib, 32),
++	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.r_15358, 32),
++};
++
++static const struct pvr_stream_ext_def pvr_apple_g10p_frag_ext_streams[] = {
++	{
++		.stream = pvr_apple_g10p_frag_regs_stream,
++		.stream_len = ARRAY_SIZE(pvr_apple_g10p_frag_regs_stream),
++		.header_mask = PVR_STREAM_EXTHDR_FRAG_G10P_REGS,
++	},
++};
++
++static const struct pvr_stream_ext_header pvr_apple_g10p_frag_ext_headers[] = {
++	[PVR_STREAM_EXTHDR_TYPE_FRAG0] = {
++		.ext_streams = cmd_frag_ext_streams_0,
++		.ext_streams_num = ARRAY_SIZE(cmd_frag_ext_streams_0),
++		.valid_mask = PVR_STREAM_EXTHDR_FRAG0_VALID,
++	},
++	[PVR_STREAM_EXTHDR_TYPE_FRAG_G10P] = {
++		.ext_streams = pvr_apple_g10p_frag_ext_streams,
++		.ext_streams_num = ARRAY_SIZE(pvr_apple_g10p_frag_ext_streams),
++		.valid_mask = PVR_STREAM_EXTHDR_FRAG_G10P_VALID,
++	},
++};
++
++const struct pvr_stream_cmd_defs pvr_apple_g10p_cmd_frag_stream = {
++	.type = PVR_STREAM_TYPE_FRAG,
++
++	.main_stream = rogue_fwif_cmd_frag_stream,
++	.main_stream_len = ARRAY_SIZE(rogue_fwif_cmd_frag_stream),
++
++	.ext_nr_headers = ARRAY_SIZE(pvr_apple_g10p_frag_ext_headers),
++	.ext_headers = pvr_apple_g10p_frag_ext_headers,
++
++	.dest_size = sizeof(struct pvr_apple_g10p_cmd_frag),
++};
+diff --git a/drivers/gpu/drm/imagination/pvr_stream_defs.h b/drivers/gpu/drm/imagination/pvr_stream_defs.h
+index 892b44b85..7b00ca8a6 100644
+--- a/drivers/gpu/drm/imagination/pvr_stream_defs.h
++++ b/drivers/gpu/drm/imagination/pvr_stream_defs.h
+@@ -17,5 +17,7 @@ extern const struct pvr_stream_cmd_defs pvr_apple_cmd_frag_stream;
+ extern const struct pvr_stream_cmd_defs pvr_apple_g5p_cmd_geom_stream;
+ extern const struct pvr_stream_cmd_defs pvr_apple_g5p_cmd_frag_stream;
+ extern const struct pvr_stream_cmd_defs pvr_apple_g5p_cmd_compute_stream;
++extern const struct pvr_stream_cmd_defs pvr_apple_g10p_cmd_geom_stream;
++extern const struct pvr_stream_cmd_defs pvr_apple_g10p_cmd_frag_stream;
+ 
+ #endif /* PVR_STREAM_DEFS_H */

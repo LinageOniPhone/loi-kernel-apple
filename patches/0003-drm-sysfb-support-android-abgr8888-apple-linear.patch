@@ -1,0 +1,814 @@
+diff --git a/drivers/gpu/drm/drm_format_helper.c b/drivers/gpu/drm/drm_format_helper.c
+index 1c8e0a0e4..3dce50681 100644
+--- a/drivers/gpu/drm/drm_format_helper.c
++++ b/drivers/gpu/drm/drm_format_helper.c
+@@ -1086,21 +1086,171 @@ static const u16 drm_srgb_to_apple_linear[256] = {
+ 	13819, 13889, 13960, 14031, 14103, 14175, 14247, 14320,
+ };
+ 
+-static void drm_fb_xrgb8888_to_xrgb2101010_apple_linear_line(void *dbuf, const void *sbuf,
+-							     unsigned int pixels)
++/*
++ * 4x4 Bayer ordered-dither threshold matrix (0..15), matching the 4 fractional
++ * bits of drm_srgb_to_apple_linear[256]. Indexing by absolute screen (x, y)
++ * eliminates the vertical column stripes caused by 1D per-scanline error
++ * diffusion on solid dark OLED backgrounds, keeps partial damage clips
++ * seamless, and removes all serial pixel-to-pixel carry dependencies.
++ */
++static const u8 drm_apple_bayer4[4][4] = {
++	{  0,  8,  2, 10 },
++	{ 12,  4, 14,  6 },
++	{  3, 11,  1,  9 },
++	{ 15,  7, 13,  5 },
++};
++
++static inline u32 drm_apple_linear_pack_xrgb(u32 pix, u32 d)
++{
++	const u16 *lut = drm_srgb_to_apple_linear;
++	u32 r = (lut[(pix >> 16) & 0xff] + d) >> 4;
++	u32 g = (lut[(pix >> 8) & 0xff] + d) >> 4;
++	u32 b = (lut[pix & 0xff] + d) >> 4;
++
++	return (r << 20) | (g << 10) | b;
++}
++
++static inline u32 drm_apple_linear_pack_xbgr(u32 pix, u32 d)
++{
++	const u16 *lut = drm_srgb_to_apple_linear;
++	u32 r = (lut[pix & 0xff] + d) >> 4;
++	u32 g = (lut[(pix >> 8) & 0xff] + d) >> 4;
++	u32 b = (lut[(pix >> 16) & 0xff] + d) >> 4;
++
++	return (r << 20) | (g << 10) | b;
++}
++
++static void drm_fb_apple_linear_line(void *dbuf, const void *sbuf,
++				     unsigned int pixels, unsigned int x0,
++				     unsigned int y, bool swap_rb)
+ {
+ 	__le32 *dbuf32 = dbuf;
+ 	const __le32 *sbuf32 = sbuf;
+-	const u16 *lut = drm_srgb_to_apple_linear;
+-	u32 r = 8, g = 8, b = 8;
++	const u8 *brow = drm_apple_bayer4[y & 3];
++	unsigned int x = x0;
++
++	/* Align to 4-pixel Bayer boundary */
++	while (pixels && (x & 3)) {
++		u32 pix = le32_to_cpup(sbuf32++);
++		u32 d = brow[x & 3];
++
++		*dbuf32++ = cpu_to_le32(swap_rb ? drm_apple_linear_pack_xbgr(pix, d) :
++						  drm_apple_linear_pack_xrgb(pix, d));
++		x++;
++		pixels--;
++	}
++
++	if (swap_rb) {
++		const __le32 black = cpu_to_le32((384U << 20) | (384U << 10) | 384U);
++		u32 d0 = brow[0], d1 = brow[1], d2 = brow[2], d3 = brow[3];
++
++		while (pixels >= 4) {
++			u32 p0 = le32_to_cpu(sbuf32[0]);
++			u32 p1 = le32_to_cpu(sbuf32[1]);
++			u32 p2 = le32_to_cpu(sbuf32[2]);
++			u32 p3 = le32_to_cpu(sbuf32[3]);
++
++			if (((p0 | p1 | p2 | p3) & 0x00ffffffU) == 0) {
++				dbuf32[0] = black;
++				dbuf32[1] = black;
++				dbuf32[2] = black;
++				dbuf32[3] = black;
++			} else {
++				dbuf32[0] = cpu_to_le32(drm_apple_linear_pack_xbgr(p0, d0));
++				dbuf32[1] = cpu_to_le32(drm_apple_linear_pack_xbgr(p1, d1));
++				dbuf32[2] = cpu_to_le32(drm_apple_linear_pack_xbgr(p2, d2));
++				dbuf32[3] = cpu_to_le32(drm_apple_linear_pack_xbgr(p3, d3));
++			}
++			sbuf32 += 4;
++			dbuf32 += 4;
++			x += 4;
++			pixels -= 4;
++		}
++	} else {
++		const __le32 black = cpu_to_le32((384U << 20) | (384U << 10) | 384U);
++		u32 d0 = brow[0], d1 = brow[1], d2 = brow[2], d3 = brow[3];
++
++		while (pixels >= 4) {
++			u32 p0 = le32_to_cpu(sbuf32[0]);
++			u32 p1 = le32_to_cpu(sbuf32[1]);
++			u32 p2 = le32_to_cpu(sbuf32[2]);
++			u32 p3 = le32_to_cpu(sbuf32[3]);
++
++			if (((p0 | p1 | p2 | p3) & 0x00ffffffU) == 0) {
++				dbuf32[0] = black;
++				dbuf32[1] = black;
++				dbuf32[2] = black;
++				dbuf32[3] = black;
++			} else {
++				dbuf32[0] = cpu_to_le32(drm_apple_linear_pack_xrgb(p0, d0));
++				dbuf32[1] = cpu_to_le32(drm_apple_linear_pack_xrgb(p1, d1));
++				dbuf32[2] = cpu_to_le32(drm_apple_linear_pack_xrgb(p2, d2));
++				dbuf32[3] = cpu_to_le32(drm_apple_linear_pack_xrgb(p3, d3));
++			}
++			sbuf32 += 4;
++			dbuf32 += 4;
++			x += 4;
++			pixels -= 4;
++		}
++	}
+ 
+ 	while (pixels--) {
+ 		u32 pix = le32_to_cpup(sbuf32++);
++		u32 d = brow[x & 3];
+ 
+-		r = (r & 15) + lut[(pix >> 16) & 0xff];
+-		g = (g & 15) + lut[(pix >> 8) & 0xff];
+-		b = (b & 15) + lut[pix & 0xff];
+-		*dbuf32++ = cpu_to_le32((r >> 4) << 20 | (g >> 4) << 10 | (b >> 4));
++		*dbuf32++ = cpu_to_le32(swap_rb ? drm_apple_linear_pack_xbgr(pix, d) :
++						  drm_apple_linear_pack_xrgb(pix, d));
++		x++;
++	}
++}
++
++static void drm_fb_to_xrgb2101010_apple_linear(struct iosys_map *dst,
++					       const unsigned int *dst_pitch,
++					       const struct iosys_map *src,
++					       const struct drm_framebuffer *fb,
++					       const struct drm_rect *clip,
++					       struct drm_format_conv_state *state,
++					       bool swap_rb)
++{
++	unsigned long linepixels = drm_rect_width(clip);
++	unsigned long lines = drm_rect_height(clip);
++	size_t len = linepixels * 4;
++	unsigned long pitch = (dst_pitch && dst_pitch[0]) ? dst_pitch[0] : len;
++	const void *vaddr = src[0].vaddr + clip_offset(clip, fb->pitches[0], fb->format->cpp[0]);
++	unsigned long i;
++
++	void *dbuf = drm_format_conv_state_reserve(state, len, GFP_KERNEL);
++
++	if (!dbuf)
++		return;
++
++	if (dst[0].is_iomem) {
++		void __iomem *dst_io = dst[0].vaddr_iomem;
++
++		for (i = 0; i < lines; ++i) {
++			drm_fb_apple_linear_line(dbuf, vaddr, linepixels,
++						 clip->x1, clip->y1 + i, swap_rb);
++#ifdef CONFIG_ARM64
++			/* simpledrm maps DRAM with ioremap_wc (MT_NORMAL_NC), so
++			 * memcpy uses 64-byte stp bursts instead of scalar 8-byte
++			 * memcpy_toio loops. */
++			memcpy((__force void *)dst_io, dbuf, len);
++#else
++			memcpy_toio(dst_io, dbuf, len);
++#endif
++			vaddr += fb->pitches[0];
++			dst_io += pitch;
++		}
++	} else {
++		void *dst_mem = dst[0].vaddr;
++
++		for (i = 0; i < lines; ++i) {
++			drm_fb_apple_linear_line(dbuf, vaddr, linepixels,
++						 clip->x1, clip->y1 + i, swap_rb);
++			memcpy(dst_mem, dbuf, len);
++			vaddr += fb->pitches[0];
++			dst_mem += pitch;
++		}
+ 	}
+ }
+ 
+@@ -1126,15 +1276,21 @@ void drm_fb_xrgb8888_to_xrgb2101010_apple_linear(struct iosys_map *dst,
+ 						 const struct drm_rect *clip,
+ 						 struct drm_format_conv_state *state)
+ {
+-	static const u8 dst_pixsize[DRM_FORMAT_MAX_PLANES] = {
+-		4,
+-	};
+-
+-	drm_fb_xfrm(dst, dst_pitch, dst_pixsize, src, fb, clip, false, state,
+-		    drm_fb_xrgb8888_to_xrgb2101010_apple_linear_line);
++	drm_fb_to_xrgb2101010_apple_linear(dst, dst_pitch, src, fb, clip, state, false);
+ }
+ EXPORT_SYMBOL(drm_fb_xrgb8888_to_xrgb2101010_apple_linear);
+ 
++void drm_fb_xbgr8888_to_xrgb2101010_apple_linear(struct iosys_map *dst,
++						 const unsigned int *dst_pitch,
++						 const struct iosys_map *src,
++						 const struct drm_framebuffer *fb,
++						 const struct drm_rect *clip,
++						 struct drm_format_conv_state *state)
++{
++	drm_fb_to_xrgb2101010_apple_linear(dst, dst_pitch, src, fb, clip, state, true);
++}
++EXPORT_SYMBOL(drm_fb_xbgr8888_to_xrgb2101010_apple_linear);
++
+ static void drm_fb_xrgb8888_to_argb2101010_line(void *dbuf, const void *sbuf, unsigned int pixels)
+ {
+ 	drm_fb_xfrm_line_32to32(dbuf, sbuf, pixels, drm_pixel_xrgb8888_to_argb2101010);
+diff --git a/drivers/gpu/drm/sysfb/drm_sysfb_helper.h b/drivers/gpu/drm/sysfb/drm_sysfb_helper.h
+index 62fea597e..bf0087e37 100644
+--- a/drivers/gpu/drm/sysfb/drm_sysfb_helper.h
++++ b/drivers/gpu/drm/sysfb/drm_sysfb_helper.h
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/container_of.h>
+ #include <linux/iosys-map.h>
++#include <linux/list.h>
+ 
+ #include <video/pixel_format.h>
+ 
+@@ -85,6 +86,11 @@ struct drm_sysfb_device {
+ 
+ 	/* hardware-framebuffer kernel address */
+ 	struct iosys_map fb_addr;
++
++	/* bounded LRU cache of active/recent scanout framebuffer vmaps */
++	struct list_head fb_vmap_lru;
++	unsigned int fb_vmap_count;
++	bool fb_vmap_lru_init;
+ };
+ 
+ static inline struct drm_sysfb_device *to_drm_sysfb_device(struct drm_device *dev)
+@@ -101,6 +107,8 @@ struct drm_sysfb_plane_state {
+ 
+ 	/* transfers framebuffer data to scanout buffer in CRTC format */
+ 	drm_sysfb_blit_func blit_to_crtc;
++	/* true if begin_fb_access reused the framebuffer's persistent vmap */
++	bool fb_vmap_cached;
+ };
+ 
+ static inline struct drm_sysfb_plane_state *
+@@ -113,8 +121,14 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
+ 				   const u32 *native_fourccs, size_t native_nfourccs,
+ 				   u32 *fourccs_out, size_t nfourccs_out);
+ 
++struct drm_framebuffer *drm_sysfb_fb_create(struct drm_device *dev, struct drm_file *file,
++					    const struct drm_format_info *info,
++					    const struct drm_mode_fb_cmd2 *mode_cmd);
++
+ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
+ 					   struct drm_plane_state *plane_state);
++void drm_sysfb_plane_helper_end_fb_access(struct drm_plane *plane,
++					  struct drm_plane_state *plane_state);
+ int drm_sysfb_plane_helper_atomic_check(struct drm_plane *plane,
+ 					struct drm_atomic_commit *new_state);
+ void drm_sysfb_plane_helper_atomic_update(struct drm_plane *plane,
+@@ -125,7 +139,7 @@ int drm_sysfb_plane_helper_get_scanout_buffer(struct drm_plane *plane,
+ 					      struct drm_scanout_buffer *sb);
+ 
+ #define DRM_SYSFB_PLANE_NFORMATS(_num_native) \
+-	((_num_native) + 1)
++	((_num_native) + 4)
+ 
+ #define DRM_SYSFB_PLANE_FORMAT_MODIFIERS \
+ 	DRM_FORMAT_MOD_LINEAR, \
+@@ -133,7 +147,7 @@ int drm_sysfb_plane_helper_get_scanout_buffer(struct drm_plane *plane,
+ 
+ #define DRM_SYSFB_PLANE_HELPER_FUNCS \
+ 	.begin_fb_access = drm_sysfb_plane_helper_begin_fb_access, \
+-	.end_fb_access = drm_gem_end_shadow_fb_access, \
++	.end_fb_access = drm_sysfb_plane_helper_end_fb_access, \
+ 	.atomic_check = drm_sysfb_plane_helper_atomic_check, \
+ 	.atomic_update = drm_sysfb_plane_helper_atomic_update, \
+ 	.atomic_disable = drm_sysfb_plane_helper_atomic_disable, \
+@@ -207,7 +221,7 @@ int drm_sysfb_connector_helper_get_modes(struct drm_connector *connector);
+  */
+ 
+ #define DRM_SYSFB_MODE_CONFIG_FUNCS \
+-	.fb_create = drm_gem_fb_create_with_dirty, \
++	.fb_create = drm_sysfb_fb_create, \
+ 	.atomic_check = drm_atomic_helper_check, \
+ 	.atomic_commit = drm_atomic_helper_commit
+ 
+diff --git a/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c b/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
+index e6afd8ddd..1a48b006e 100644
+--- a/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
++++ b/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/export.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
+ #include <linux/slab.h>
+ 
+ #include <drm/drm_atomic.h>
+@@ -11,6 +13,7 @@
+ #include <drm/drm_edid.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_gem.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_panic.h>
+ #include <drm/drm_print.h>
+@@ -128,6 +131,9 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
+ 	 */
+ 	static const u32 extra_fourccs[] = {
+ 		DRM_FORMAT_XRGB8888,
++		DRM_FORMAT_ARGB8888,
++		DRM_FORMAT_ABGR8888,
++		DRM_FORMAT_XBGR8888,
+ 	};
+ 	static const size_t extra_nfourccs = ARRAY_SIZE(extra_fourccs);
+ 
+@@ -184,8 +190,11 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
+ }
+ EXPORT_SYMBOL(drm_sysfb_build_fourcc_list);
+ 
++static void drm_sysfb_plane_state_release_vmap(struct drm_sysfb_plane_state *sysfb_plane_state);
++
+ static void drm_sysfb_plane_state_destroy(struct drm_sysfb_plane_state *sysfb_plane_state)
+ {
++	drm_sysfb_plane_state_release_vmap(sysfb_plane_state);
+ 	__drm_gem_destroy_shadow_plane_state(&sysfb_plane_state->base);
+ 
+ 	kfree(sysfb_plane_state);
+@@ -202,7 +211,7 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
+ {
+ 	if (src_format == dst_format) {
+ 		return drm_sysfb_memcpy;
+-	} else if (src_format == DRM_FORMAT_XRGB8888) {
++	} else if (src_format == DRM_FORMAT_XRGB8888 || src_format == DRM_FORMAT_ARGB8888) {
+ 		switch (dst_format) {
+ 		case DRM_FORMAT_RGB565:
+ 			return drm_fb_xrgb8888_to_rgb565;
+@@ -218,6 +227,8 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
+ 			return drm_fb_xrgb8888_to_rgb888;
+ 		case DRM_FORMAT_BGR888:
+ 			return drm_fb_xrgb8888_to_bgr888;
++		case DRM_FORMAT_XRGB8888:
++			return drm_sysfb_memcpy;
+ 		case DRM_FORMAT_ARGB8888:
+ 			return drm_fb_xrgb8888_to_argb8888;
+ 		case DRM_FORMAT_XBGR8888:
+@@ -233,25 +244,164 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
+ 		case DRM_FORMAT_RGB332:
+ 			return drm_fb_xrgb8888_to_rgb332;
+ 		}
++	} else if ((src_format == DRM_FORMAT_ABGR8888 || src_format == DRM_FORMAT_XBGR8888) &&
++		   (dst_format == DRM_FORMAT_XRGB8888 || dst_format == DRM_FORMAT_ARGB8888)) {
++		return drm_fb_xrgb8888_to_xbgr8888;
+ 	}
+ 
+ 	return NULL;
+ }
+ 
++/*
++ * Framebuffer
++ *
++ * Cache kernel vmaps for a bounded set of recently scanned-out native GEM
++ * framebuffers so atomic commits do not vmap/vunmap and broadcast TLB
++ * shootdown IPIs on every frame, without pinning unused ADDFB2 objects.
++ */
++
++#define DRM_SYSFB_FB_VMAP_CACHE_MAX	4
++
++static DEFINE_MUTEX(drm_sysfb_vmap_lock);
++
++struct drm_sysfb_fb {
++	struct drm_framebuffer base;
++	struct list_head vmap_lru;
++	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
++	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
++	unsigned int vmap_active;
++	bool vmap_cached;
++	bool imported;
++};
++
++static struct drm_sysfb_fb *to_drm_sysfb_fb(struct drm_framebuffer *fb)
++{
++	return container_of(fb, struct drm_sysfb_fb, base);
++}
++
++static void drm_sysfb_fb_vmap_evict_locked(struct drm_sysfb_device *sysfb)
++{
++	struct drm_sysfb_fb *pos, *tmp;
++
++	list_for_each_entry_safe_reverse(pos, tmp, &sysfb->fb_vmap_lru, vmap_lru) {
++		if (sysfb->fb_vmap_count <= DRM_SYSFB_FB_VMAP_CACHE_MAX)
++			break;
++		if (pos->vmap_active)
++			continue;
++
++		list_del_init(&pos->vmap_lru);
++		sysfb->fb_vmap_count--;
++		pos->vmap_cached = false;
++		drm_gem_fb_vunmap(&pos->base, pos->map);
++	}
++}
++
++static void drm_sysfb_fb_destroy(struct drm_framebuffer *fb)
++{
++	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(fb->dev);
++	struct drm_sysfb_fb *sfb = to_drm_sysfb_fb(fb);
++	unsigned int i;
++
++	mutex_lock(&drm_sysfb_vmap_lock);
++	if (sfb->vmap_cached) {
++		drm_WARN_ON(fb->dev, sfb->vmap_active);
++		list_del_init(&sfb->vmap_lru);
++		sysfb->fb_vmap_count--;
++		sfb->vmap_cached = false;
++		drm_gem_fb_vunmap(fb, sfb->map);
++	}
++	mutex_unlock(&drm_sysfb_vmap_lock);
++
++	for (i = 0; i < fb->format->num_planes; i++)
++		drm_gem_object_put(fb->obj[i]);
++
++	drm_framebuffer_cleanup(fb);
++	kfree(sfb);
++}
++
++static const struct drm_framebuffer_funcs drm_sysfb_fb_funcs = {
++	.destroy = drm_sysfb_fb_destroy,
++	.create_handle = drm_gem_fb_create_handle,
++	.dirty = drm_atomic_helper_dirtyfb,
++};
++
++struct drm_framebuffer *drm_sysfb_fb_create(struct drm_device *dev, struct drm_file *file,
++					    const struct drm_format_info *info,
++					    const struct drm_mode_fb_cmd2 *mode_cmd)
++{
++	struct drm_sysfb_fb *sfb;
++	unsigned int i;
++	int ret;
++
++	sfb = kzalloc_obj(*sfb);
++	if (!sfb)
++		return ERR_PTR(-ENOMEM);
++
++	INIT_LIST_HEAD(&sfb->vmap_lru);
++
++	ret = drm_gem_fb_init_with_funcs(dev, &sfb->base, file, info, mode_cmd,
++					 &drm_sysfb_fb_funcs);
++	if (ret) {
++		kfree(sfb);
++		return ERR_PTR(ret);
++	}
++
++	for (i = 0; i < info->num_planes; i++) {
++		if (drm_gem_is_imported(sfb->base.obj[i])) {
++			sfb->imported = true;
++			break;
++		}
++	}
++
++	return &sfb->base;
++}
++EXPORT_SYMBOL(drm_sysfb_fb_create);
++
+ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
+ 					   struct drm_plane_state *plane_state)
+ {
+ 	struct drm_device *dev = plane->dev;
++	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(dev);
+ 	struct drm_sysfb_plane_state *sysfb_plane_state = to_drm_sysfb_plane_state(plane_state);
++	struct drm_shadow_plane_state *shadow_plane_state = &sysfb_plane_state->base;
+ 	struct drm_framebuffer *fb = plane_state->fb;
+ 	struct drm_crtc_state *crtc_state;
+ 	struct drm_sysfb_crtc_state *sysfb_crtc_state;
+ 	drm_sysfb_blit_func blit_to_crtc;
+ 	int ret;
+ 
+-	ret = drm_gem_begin_shadow_fb_access(plane, plane_state);
+-	if (ret)
+-		return ret;
++	if (fb && fb->funcs == &drm_sysfb_fb_funcs && !to_drm_sysfb_fb(fb)->imported) {
++		struct drm_sysfb_fb *sfb = to_drm_sysfb_fb(fb);
++
++		mutex_lock(&drm_sysfb_vmap_lock);
++		if (!sysfb->fb_vmap_lru_init) {
++			INIT_LIST_HEAD(&sysfb->fb_vmap_lru);
++			sysfb->fb_vmap_lru_init = true;
++		}
++		if (!sfb->vmap_cached) {
++			ret = drm_gem_fb_vmap(fb, sfb->map, sfb->data);
++			if (ret) {
++				mutex_unlock(&drm_sysfb_vmap_lock);
++				return ret;
++			}
++			sfb->vmap_cached = true;
++			list_add(&sfb->vmap_lru, &sysfb->fb_vmap_lru);
++			sysfb->fb_vmap_count++;
++		} else {
++			list_move(&sfb->vmap_lru, &sysfb->fb_vmap_lru);
++		}
++		sfb->vmap_active++;
++		drm_sysfb_fb_vmap_evict_locked(sysfb);
++		memcpy(shadow_plane_state->map, sfb->map, sizeof(shadow_plane_state->map));
++		memcpy(shadow_plane_state->data, sfb->data, sizeof(shadow_plane_state->data));
++		sysfb_plane_state->fb_vmap_cached = true;
++		mutex_unlock(&drm_sysfb_vmap_lock);
++	} else {
++		sysfb_plane_state->fb_vmap_cached = false;
++		ret = drm_gem_begin_shadow_fb_access(plane, plane_state);
++		if (ret)
++			return ret;
++	}
+ 
+ 	if (!fb)
+ 		return 0;
+@@ -260,32 +410,78 @@ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
+ 
+ 	crtc_state = drm_atomic_get_new_crtc_state(plane_state->state, plane_state->crtc);
+ 	if (drm_WARN_ON_ONCE(dev, !crtc_state))
+-		goto err_drm_gem_end_shadow_fb_access;
++		goto err_end_fb_access;
+ 	sysfb_crtc_state = to_drm_sysfb_crtc_state(crtc_state);
+ 
+ 	if (drm_WARN_ON_ONCE(dev, !sysfb_crtc_state->format))
+-		goto err_drm_gem_end_shadow_fb_access;
++		goto err_end_fb_access;
+ 	blit_to_crtc = drm_sysfb_get_blit_func(sysfb_crtc_state->format->format,
+ 					       fb->format->format);
+ 	if (to_drm_sysfb_device(dev)->fb_apple_linear &&
+-	    sysfb_crtc_state->format->format == DRM_FORMAT_XRGB2101010)
+-		blit_to_crtc = fb->format->format == DRM_FORMAT_XRGB8888 ?
+-			       drm_fb_xrgb8888_to_xrgb2101010_apple_linear : NULL;
++	    sysfb_crtc_state->format->format == DRM_FORMAT_XRGB2101010) {
++		switch (fb->format->format) {
++		case DRM_FORMAT_XRGB8888:
++		case DRM_FORMAT_ARGB8888:
++			blit_to_crtc = drm_fb_xrgb8888_to_xrgb2101010_apple_linear;
++			break;
++		case DRM_FORMAT_XBGR8888:
++		case DRM_FORMAT_ABGR8888:
++			blit_to_crtc = drm_fb_xbgr8888_to_xrgb2101010_apple_linear;
++			break;
++		default:
++			blit_to_crtc = NULL;
++			break;
++		}
++	}
+ 	if (!blit_to_crtc) {
+ 		drm_warn_once(dev, "No blit helper from %p4cc to %p4cc found.\n",
+ 			      &fb->format->format, &sysfb_crtc_state->format->format);
+-		goto err_drm_gem_end_shadow_fb_access;
++		goto err_end_fb_access;
+ 	}
+ 	sysfb_plane_state->blit_to_crtc = blit_to_crtc;
+ 
+ 	return 0;
+ 
+-err_drm_gem_end_shadow_fb_access:
+-	drm_gem_end_shadow_fb_access(plane, plane_state);
++err_end_fb_access:
++	drm_sysfb_plane_helper_end_fb_access(plane, plane_state);
+ 	return ret;
+ }
+ EXPORT_SYMBOL(drm_sysfb_plane_helper_begin_fb_access);
+ 
++static void drm_sysfb_plane_state_release_vmap(struct drm_sysfb_plane_state *sysfb_plane_state)
++{
++	struct drm_framebuffer *fb = sysfb_plane_state->base.base.fb;
++
++	if (!sysfb_plane_state->fb_vmap_cached)
++		return;
++
++	sysfb_plane_state->fb_vmap_cached = false;
++	if (fb && fb->funcs == &drm_sysfb_fb_funcs) {
++		struct drm_sysfb_device *sysfb = to_drm_sysfb_device(fb->dev);
++		struct drm_sysfb_fb *sfb = to_drm_sysfb_fb(fb);
++
++		mutex_lock(&drm_sysfb_vmap_lock);
++		if (sfb->vmap_active)
++			sfb->vmap_active--;
++		drm_sysfb_fb_vmap_evict_locked(sysfb);
++		mutex_unlock(&drm_sysfb_vmap_lock);
++	}
++}
++
++void drm_sysfb_plane_helper_end_fb_access(struct drm_plane *plane,
++					  struct drm_plane_state *plane_state)
++{
++	struct drm_sysfb_plane_state *sysfb_plane_state = to_drm_sysfb_plane_state(plane_state);
++
++	if (sysfb_plane_state->fb_vmap_cached) {
++		drm_sysfb_plane_state_release_vmap(sysfb_plane_state);
++		return;
++	}
++
++	drm_gem_end_shadow_fb_access(plane, plane_state);
++}
++EXPORT_SYMBOL(drm_sysfb_plane_helper_end_fb_access);
++
+ int drm_sysfb_plane_helper_atomic_check(struct drm_plane *plane,
+ 					struct drm_atomic_commit *new_state)
+ {
+@@ -458,6 +654,7 @@ struct drm_plane_state *drm_sysfb_plane_atomic_duplicate_state(struct drm_plane
+ 
+ 	__drm_gem_duplicate_shadow_plane_state(plane, new_shadow_plane_state);
+ 	new_sysfb_plane_state->blit_to_crtc = sysfb_plane_state->blit_to_crtc;
++	new_sysfb_plane_state->fb_vmap_cached = false;
+ 
+ 	return &new_shadow_plane_state->base;
+ }
+diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm.c
+index 2326e2701..8c532e6b6 100644
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -14,6 +14,7 @@
+ #include <linux/pm.h>
+ #include <linux/pm_domain.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/sizes.h>
+ 
+ #include <video/display_timing.h>
+ #include <video/of_display_timing.h>
+@@ -25,6 +26,7 @@
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_dumb_buffers.h>
+ #include <drm/drm_fbdev_shmem.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+@@ -36,6 +38,8 @@
+ #include <drm/drm_of.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
++#include <drm/drm_vblank_helper.h>
+ 
+ #include "drm_sysfb_helper.h"
+ 
+@@ -796,6 +800,8 @@ static void simpledrm_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_com
+ 		drm_err(crtc->dev, "failed to set H9G extra subframes to %u\n", subframes);
+ 
+ 	drm_dev_exit(idx);
++
++	drm_crtc_vblank_on(crtc);
+ }
+ 
+ static int simpledrm_get_modes(struct drm_connector *connector)
+@@ -833,17 +839,23 @@ static const struct drm_plane_funcs simpledrm_primary_plane_funcs = {
+ 
+ static const struct drm_crtc_helper_funcs simpledrm_crtc_helper_funcs = {
+ 	DRM_SYSFB_CRTC_HELPER_FUNCS,
++	.atomic_flush = drm_crtc_vblank_atomic_flush,
++	.atomic_enable = drm_crtc_vblank_atomic_enable,
++	.atomic_disable = drm_crtc_vblank_atomic_disable,
+ };
+ 
+ /* Only a display with an adopted H9G boot scanout offers alternate cadences. */
+ static const struct drm_crtc_helper_funcs simpledrm_h9g_crtc_helper_funcs = {
+ 	.mode_valid = simpledrm_mode_valid,
+ 	.atomic_check = drm_sysfb_crtc_helper_atomic_check,
++	.atomic_flush = drm_crtc_vblank_atomic_flush,
+ 	.atomic_enable = simpledrm_atomic_enable,
++	.atomic_disable = drm_crtc_vblank_atomic_disable,
+ };
+ 
+ static const struct drm_crtc_funcs simpledrm_crtc_funcs = {
+ 	DRM_SYSFB_CRTC_FUNCS,
++	DRM_CRTC_VBLANK_TIMER_FUNCS,
+ 	.destroy = drm_crtc_cleanup,
+ };
+ 
+@@ -882,6 +894,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 	struct drm_device *dev;
+ 	int width, height, stride;
+ 	u16 width_mm = 0, height_mm = 0;
++	unsigned int uncrop_rows = 0;
++	struct resource uncrop_res;
+ 	struct device_node *panel_node;
+ 	enum drm_panel_orientation orientation = DRM_MODE_PANEL_ORIENTATION_UNKNOWN;
+ 	const struct drm_format_info *format;
+@@ -983,6 +997,22 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 		}
+ 		stride = pitch;
+ 	}
++	if (of_node && !mem &&
++	    (of_machine_is_compatible("apple,d221") || of_machine_is_compatible("apple,d22")) &&
++	    of_property_read_bool(of_node, "apple,extended-range-linear") &&
++	    width == 1125 && height == 2346 && stride == 4544) {
++		/*
++		 * m1n1 hides the iPhone X notch by cropping the top 90 rows.
++		 * Restore the full 1125x2436 OLED so Android renders into
++		 * both ears beside the physical notch with its DisplayCutout.
++		 */
++		uncrop_rows = 90;
++		height += uncrop_rows;
++		if (!width_mm && !height_mm) {
++			width_mm = 62;
++			height_mm = 135;
++		}
++	}
+ 	if (check_mul_overflow(height, stride, &size)) {
+ 		drm_err(dev, "framebuffer size exceeds maximum\n");
+ 		return ERR_PTR(-EINVAL);
+@@ -1035,6 +1065,17 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 		if (!res)
+ 			return ERR_PTR(-EINVAL);
++		if (uncrop_rows) {
++			resource_size_t delta = (resource_size_t)uncrop_rows * stride;
++
++			if (res->start >= delta) {
++				uncrop_res = *res;
++				uncrop_res.start -= delta;
++				res = &uncrop_res;
++				drm_info(dev, "restored full iPhone X OLED framebuffer (%dx%d at %pr)\n",
++					 width, height, res);
++			}
++		}
+ 
+ 		ret = devm_aperture_acquire_for_platform_device(pdev, res->start,
+ 								resource_size(res));
+@@ -1152,6 +1193,10 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
++	ret = drm_vblank_init(dev, 1);
++	if (ret)
++		return ERR_PTR(ret);
++
+ 	drm_mode_config_reset(dev);
+ 
+ 	return sdev;
+@@ -1161,10 +1206,27 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+  * DRM driver
+  */
+ 
++static int simpledrm_dumb_create(struct drm_file *file, struct drm_device *dev,
++				 struct drm_mode_create_dumb *args)
++{
++	int ret;
++
++	/*
++	 * Align scanlines to 64 bytes so that importers with pitch constraints
++	 * can use dumb buffers.
++	 */
++	ret = drm_mode_size_dumb(dev, args, SZ_64, 0);
++	if (ret)
++		return ret;
++
++	return drm_gem_shmem_create_with_handle(file, dev, args->size, &args->handle);
++}
++
+ DEFINE_DRM_GEM_FOPS(simpledrm_fops);
+ 
+ static struct drm_driver simpledrm_driver = {
+-	DRM_GEM_SHMEM_DRIVER_OPS,
++	.gem_prime_import	= drm_gem_shmem_prime_import_no_map,
++	.dumb_create		= simpledrm_dumb_create,
+ 	DRM_FBDEV_SHMEM_DRIVER_OPS,
+ 	.name			= DRIVER_NAME,
+ 	.desc			= DRIVER_DESC,
+@@ -1224,6 +1286,7 @@ static void simpledrm_remove(struct platform_device *pdev)
+ 	struct drm_device *dev = &sdev->sysfb.dev;
+ 
+ 	drm_dev_unplug(dev);
++	drm_atomic_helper_shutdown(dev);
+ }
+ 
+ static void simpledrm_shutdown(struct platform_device *pdev)
+@@ -1231,11 +1294,10 @@ static void simpledrm_shutdown(struct platform_device *pdev)
+ 	struct simpledrm_device *sdev = platform_get_drvdata(pdev);
+ 	struct drm_device *dev = &sdev->sysfb.dev;
+ 
+-	if (!sdev->h9g)
+-		return;
+-
+ 	drm_dev_unplug(dev);
+-	simpledrm_h9g_restore(sdev);
++	drm_atomic_helper_shutdown(dev);
++	if (sdev->h9g)
++		simpledrm_h9g_restore(sdev);
+ }
+ 
+ static const struct of_device_id simpledrm_of_match_table[] = {
+diff --git a/drivers/gpu/drm/sysfb/vesadrm.c b/drivers/gpu/drm/sysfb/vesadrm.c
+index 6a67b2d2e..b0d56ee15 100644
+--- a/drivers/gpu/drm/sysfb/vesadrm.c
++++ b/drivers/gpu/drm/sysfb/vesadrm.c
+@@ -304,7 +304,7 @@ static int vesadrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
+ 
+ static const struct drm_plane_helper_funcs vesadrm_primary_plane_helper_funcs = {
+ 	.begin_fb_access = drm_sysfb_plane_helper_begin_fb_access,
+-	.end_fb_access = drm_gem_end_shadow_fb_access,
++	.end_fb_access = drm_sysfb_plane_helper_end_fb_access,
+ 	.atomic_check = vesadrm_primary_plane_helper_atomic_check,
+ 	.atomic_update = drm_sysfb_plane_helper_atomic_update,
+ 	.atomic_disable = drm_sysfb_plane_helper_atomic_disable,
+diff --git a/include/drm/drm_format_helper.h b/include/drm/drm_format_helper.h
+index d78c602f8..60b464f02 100644
+--- a/include/drm/drm_format_helper.h
++++ b/include/drm/drm_format_helper.h
+@@ -121,6 +121,10 @@ void drm_fb_xrgb8888_to_xrgb2101010_apple_linear(struct iosys_map *dst, const un
+ 				    const struct iosys_map *src, const struct drm_framebuffer *fb,
+ 				    const struct drm_rect *clip,
+ 				    struct drm_format_conv_state *state);
++void drm_fb_xbgr8888_to_xrgb2101010_apple_linear(struct iosys_map *dst, const unsigned int *dst_pitch,
++				    const struct iosys_map *src, const struct drm_framebuffer *fb,
++				    const struct drm_rect *clip,
++				    struct drm_format_conv_state *state);
+ void drm_fb_xrgb8888_to_argb2101010(struct iosys_map *dst, const unsigned int *dst_pitch,
+ 				    const struct iosys_map *src, const struct drm_framebuffer *fb,
+ 				    const struct drm_rect *clip,

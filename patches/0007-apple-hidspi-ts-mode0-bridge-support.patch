@@ -1,0 +1,186 @@
+--- a/drivers/input/touchscreen/apple_hidspi_ts.c
++++ b/drivers/input/touchscreen/apple_hidspi_ts.c
+@@ -240,6 +240,7 @@
+ 	struct work_struct resume_work;
+ 	bool irq_on;		/* interrupt variants: enabled */
+ 	bool recovery_irq_disabled;
++	bool hbpp_mode0;	/* HBPP bootloader speaks SPI mode 0 (bridge IC) */
+ 	bool retained;
+ 	bool wake_irq_disabled;	/* the IRQ thread's disable during suspend */
+ 	bool wake_pending;
+@@ -299,20 +300,24 @@
+ 		ret = ahts_xfer(ts, pkt, NULL, len);
+ 		if (ret)
+ 			return ret;
+-		if (!want)
++		if (!want) {
++			if (ts->hbpp_mode0)
++				msleep(5);
+ 			return 0;
++		}
+ 		/*
+ 		 * Polling the acknowledge instead of waiting the whole delay
+ 		 * loads the XR's firmware in 0.34 s instead of 2.2 s. The last
+ 		 * packet, which starts the firmware and takes any answer,
+ 		 * still gets the full wait.
+ 		 */
+-		if (ts->variant->hbpp_ack_delay_ms && want != HBPP_ACK_ANY) {
++		if ((ts->variant->hbpp_ack_delay_ms || ts->hbpp_mode0) &&
++		    want != HBPP_ACK_ANY) {
+ 			unsigned long end = jiffies + msecs_to_jiffies(
+ 				2 * ts->variant->hbpp_ack_delay_ms + 20);
+ 
+ 			do {
+-				usleep_range(200, 300);
++				usleep_range(300, 500);
+ 				ret = ahts_hbpp_ack(ts, &reply);
+ 				if (!ret && (want == HBPP_ACK_ANY || reply == want))
+ 					return 0;
+@@ -380,17 +385,53 @@
+ 	return false;
+ }
+ 
+-static int ahts_hbpp_detect(struct apple_hidspi_ts *ts)
++static int ahts_hbpp_detect_mode(struct apple_hidspi_ts *ts, u32 mode)
+ {
+ 	int ret;
+ 
++	ret = ahts_set_mode(ts, mode);
++	if (ret)
++		return ret;
+ 	ret = ahts_xfer(ts, hbpp_nop, ts->rx, sizeof(hbpp_nop));
+ 	if (ret)
+ 		return ret;
+ 	if (ahts_hbpp_word(get_unaligned_be16(ts->rx)) &&
+ 	    ahts_hbpp_word(get_unaligned_be16(ts->rx + 2)))
+ 		return 0;
+-	dev_dbg(&ts->spi->dev, "no HBPP bootloader: %*ph\n", 4, ts->rx);
++	dev_dbg(&ts->spi->dev, "no HBPP bootloader in mode %u: %*ph\n",
++		mode, 4, ts->rx);
++	return -ENODEV;
++}
++
++static int ahts_hbpp_detect(struct apple_hidspi_ts *ts)
++{
++	ts->hbpp_mode0 = false;
++	if (!ahts_hbpp_detect_mode(ts, ts->variant->hbpp_mode))
++		return 0;
++
++	/*
++	 * Aftermarket iPhone X display assemblies use an HBPP-emulating
++	 * bridge IC that speaks SPI mode 0 instead of mode 3, requires
++	 * 0xff idle padding (all-zeroes resets it back to HBPP), and
++	 * switches into HIDSPI immediately after Clear CM4 Reset Bit.
++	 */
++	if (ts->variant->hbpp_mode == SPI_MODE_3) {
++		gpiod_set_value_cansleep(ts->reset, 1);
++		fsleep(10000);
++		if (!ahts_set_mode(ts, SPI_MODE_0)) {
++			ts->pkt[0] = 0;
++			ahts_xfer(ts, ts->pkt, ts->rx, 1);
++			gpiod_set_value_cansleep(ts->reset, 0);
++			msleep(ts->variant->reset_settle_ms ?: 100);
++			if (!ahts_hbpp_detect_mode(ts, SPI_MODE_0)) {
++				ts->hbpp_mode0 = true;
++				memset(ts->irq_tx, 0xff, HIDSPI_XFER);
++				dev_info(&ts->spi->dev,
++					 "HBPP bootloader detected in SPI mode 0 (bridge IC)\n");
++				return 0;
++			}
++		}
++	}
+ 	return -ENODEV;
+ }
+ 
+@@ -562,6 +603,8 @@
+ 				return -EINVAL;
+ 			addr = get_unaligned_le32(d + i);
+ 			i += 4;
++			if (ts->hbpp_mode0 && i == n)
++				break;
+ 			if (!ahts_hbpp_read(ts, addr, &r))
+ 				dev_dbg(dev, "read %#x = %#x\n", addr, r);
+ 			break;
+@@ -779,13 +822,17 @@
+ /* K1: send a packet followed by the device's status with CS still asserted. */
+ static int ahts_k1_write(struct apple_hidspi_ts *ts)
+ {
++	static const u8 ff_pad[HIDSPI_STATUS_LEN] = {
++		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	};
+ 	struct spi_transfer t[3] = {
+ 		{ .delay = { .value = ts->variant->cs_delay_us,
+ 			     .unit = SPI_DELAY_UNIT_USECS } },
+ 		{ .tx_buf = ts->tx, .len = HIDSPI_XFER,
+ 		  .delay = { .value = HIDSPI_STAGE_US,
+ 			     .unit = SPI_DELAY_UNIT_USECS } },
+-		{ .rx_buf = ts->rx, .len = HIDSPI_STATUS_LEN },
++		{ .tx_buf = ts->hbpp_mode0 ? ff_pad : NULL,
++		  .rx_buf = ts->rx, .len = HIDSPI_STATUS_LEN },
+ 	};
+ 	int ret;
+ 
+@@ -803,6 +850,8 @@
+ 
+ 	guard(mutex)(&ts->lock);
+ 	memset(ts->tx, 0, HIDSPI_XFER);
++	if (ts->hbpp_mode0)
++		put_unaligned_le32(HIDSPI_PAD_WORD, ts->tx);
+ 	pkt[0] = HIDSPI_WRITE;
+ 	pkt[1] = HIDSPI_DEV_TOUCH;
+ 	put_unaligned_le16(10, pkt + 6);
+@@ -1394,7 +1443,8 @@
+ 	}
+ 	if (!ok) {
+ 		/* Back in the HBPP bootloader: the firmware is gone. */
+-		if (get_unaligned_be16(ts->irq_rx) == HBPP_ERROR &&
++		if ((get_unaligned_be16(ts->irq_rx) == HBPP_ERROR ||
++		     (ts->hbpp_mode0 && get_unaligned_be16(ts->irq_rx) == 0x1f01)) &&
+ 		    ++ts->bootloader_seen == RECOVER_AFTER) {
+ 			disable_irq_nosync(ts->spi->irq);
+ 			ts->recovery_irq_disabled = true;
+@@ -1424,6 +1474,8 @@
+ 	enable_irq(ts->spi->irq);
+ 	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
+ 		dev_warn(&ts->spi->dev, "no boot message after reload\n");
++	if (ts->hbpp_mode0)
++		ahts_request_surface(ts);
+ }
+ 
+ static void ahts_stop_reports(void *data)
+@@ -1578,8 +1630,15 @@
+ 		input_set_capability(input, EV_KEY, KEY_WAKEUP);
+ 	}
+ 
+-	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
+-		dev_warn(dev, "no boot message from the firmware\n");
++	if (!wait_for_completion_timeout(&ts->booted,
++					 msecs_to_jiffies(ts->hbpp_mode0 ? 200 : 1000))) {
++		bool ok;
++
++		if (ts->hbpp_mode0 && !ahts_read(ts, &ok) && ok)
++			ahts_handle(ts);
++		if (!completion_done(&ts->booted))
++			dev_warn(dev, "no boot message from the firmware\n");
++	}
+ 	if (ahts_request_surface(ts) ||
+ 	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
+ 		if (ts->max_x <= ts->min_x)
+@@ -1608,7 +1667,7 @@
+ 		ahts_release(ts);
+ 	bitmap_zero(ts->prev, 256);
+ 
+-	if (retain && ts->variant->retained_sleep && ts->powered) {
++	if (retain && ts->variant->retained_sleep && !ts->hbpp_mode0 && ts->powered) {
+ 		/* Resume work may have been cancelled before waking the firmware. */
+ 		if (!ts->retained) {
+ 			if (wake)
+@@ -1710,6 +1769,8 @@
+ 	} else {
+ 		enable_irq(ts->spi->irq);
+ 		ts->irq_on = true;
++		if (ts->hbpp_mode0)
++			ahts_request_surface(ts);
+ 	}
+ }
+ 
