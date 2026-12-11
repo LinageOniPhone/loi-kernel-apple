@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LinageOniPhone Contributors <loi@localhost>
+Date: Fri, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 0019] soc: apple: expose A11 MCA5 haptic DMA endpoints
+
+Extend apple_sio_t8015_dma_ranges with {0x78, 0x79} (ADT mca5a audio-haptic
+TX/RX pair on d221/d22, used by the Taptic Engine actuator path). Without
+this, apple_sio_dma rejects boards whose apple,dma-configs lists the
+haptic endpoints ("endpoint 0x78"), the SIO DMA probe fails, and no ASoC
+card can create PCMs (-517). Verified live: 22 DMA channels, iPhone X
+card registers, playback + capture work.
+Assisted-by: LLM
+---
+diff --git a/drivers/soc/apple/apple-sio-core.c b/drivers/soc/apple/apple-sio-core.c
+index d3db089d6de4..56f8b2b8a115 100644
+--- a/drivers/soc/apple/apple-sio-core.c
++++ b/drivers/soc/apple/apple-sio-core.c
+@@ -1326,10 +1326,13 @@ static const struct apple_sio_hw apple_sio_s5l8960x_hw = {
+ 
+ /*
+  * The A11's MCA endpoints (ADT dma-channels of the iPhone 8 Plus): clusters
+- * 0 to 4, a TX and an RX for each half.
++ * 0 to 4, a TX and an RX for each half. Plus the MCA5 audio-haptic pair
++ * (ADT mca5a: 0x78 TX / 0x79 RX on d221/d22, used by the Taptic Engine
++ * actuator path); kept dormant until a haptic DAI is wired.
+  */
+ static const struct apple_sio_dma_range apple_sio_t8015_dma_ranges[] = {
+ 	{ 0x28, 0x3b },
++	{ 0x78, 0x79 },
+ };
+ 
+ static const struct apple_sio_hw apple_sio_t8015_hw = {
