@@ -203,9 +203,10 @@ struct pvr_apple {
 	bool sys_suspended;	/* system sleep: no wake until resume */
 };
 
-static bool pvr_apple_enable;
+static bool pvr_apple_enable = true;
 module_param_named(apple_enable, pvr_apple_enable, bool, 0400);
-MODULE_PARM_DESC(apple_enable, "Apple A11: start the GPU firmware at probe (x-droid bring-up)");
+MODULE_PARM_DESC(apple_enable,
+		 "Apple A11: start the GPU firmware at probe (default true; pass apple_enable=0 to disable)");
 
 static unsigned int pvr_apple_selftest;
 module_param_named(apple_selftest, pvr_apple_selftest, uint, 0400);

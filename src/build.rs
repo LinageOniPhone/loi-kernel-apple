@@ -93,10 +93,28 @@ pub fn build(upstream: &Upstream, boards: &PlatformManifest, opts: &BuildOptions
         artifacts.join("kernel.release"),
     )?;
     if opts.modules {
-        let staging = format!("INSTALL_MOD_PATH={}", artifacts.join("modules").display());
+        let mod_staging = artifacts.join("modules");
+        if mod_staging.exists() {
+            fs::remove_dir_all(&mod_staging)?;
+        }
+        let staging = format!("INSTALL_MOD_PATH={}", mod_staging.display());
         make(&["modules_install", "INSTALL_MOD_STRIP=1", &staging])?;
+
+        let oot_gpu_src = repo.join("powervr-t8015");
+        if oot_gpu_src.join("Makefile").is_file() {
+            build_powervr_t8015(
+                &oot_gpu_src,
+                &source,
+                &obj,
+                &out,
+                &boards.platform.arch,
+                opts.jobs,
+                &staging,
+            )?;
+        }
+
         let release = fs::read_to_string(artifacts.join("kernel.release"))?;
-        let installed = artifacts.join("modules/lib/modules").join(release.trim());
+        let installed = mod_staging.join("lib/modules").join(release.trim());
         let flat = artifacts.join("ramdisk-modules");
         if flat.exists() {
             fs::remove_dir_all(&flat)?;
@@ -105,6 +123,61 @@ pub fn build(upstream: &Upstream, boards: &PlatformManifest, opts: &BuildOptions
         println!("{count} modules flattened for the first-stage ramdisk");
     }
     println!("artifacts in {}", artifacts.display());
+    Ok(())
+}
+
+/// Builds the out-of-tree `powervr-t8015.ko` (x-droid Apple A11 GPU driver) in a
+/// clean staging directory under `out/powervr-t8015`, strips debug symbols with
+/// `llvm-strip --strip-debug`, and installs it into `INSTALL_MOD_PATH` so `depmod`
+/// registers its dependencies and aliases alongside the in-tree modules.
+fn build_powervr_t8015(
+    src: &Path,
+    kernel_src: &Path,
+    obj: &Path,
+    out: &Path,
+    arch: &str,
+    jobs: usize,
+    staging: &str,
+) -> Result<()> {
+    let build_dir = out.join("powervr-t8015");
+    if build_dir.exists() {
+        fs::remove_dir_all(&build_dir)?;
+    }
+    fs::create_dir_all(&build_dir)?;
+    for entry in fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), build_dir.join(entry.file_name()))?;
+        }
+    }
+
+    let make_oot = |extra: &[&str]| -> Result<()> {
+        let mut cmd = Command::new("make");
+        cmd.arg("-C")
+            .arg(&build_dir)
+            .arg(format!("KERNEL_SRC={}", kernel_src.display()))
+            .arg(format!("O={}", obj.display()))
+            .arg(format!("ARCH={arch}"))
+            .arg("LLVM=1")
+            .arg(format!("-j{jobs}"))
+            .args(extra);
+        run(&mut cmd)
+    };
+
+    make_oot(&["modules"])?;
+
+    let ko = build_dir.join("powervr-t8015.ko");
+    ensure!(
+        ko.is_file(),
+        "out-of-tree build did not produce {}",
+        ko.display()
+    );
+    let mut strip = Command::new("llvm-strip");
+    strip.arg("--strip-debug").arg(&ko);
+    run(&mut strip)?;
+
+    make_oot(&["INSTALL_MOD_STRIP=1", staging, "modules_install"])?;
+    println!("built and installed out-of-tree {}", ko.display());
     Ok(())
 }
 
