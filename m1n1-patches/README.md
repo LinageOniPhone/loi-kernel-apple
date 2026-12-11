@@ -11,6 +11,11 @@ Ported from `martepato/x-droid` (`m1n1-patches/`) for `OrchardLinux/m1n1`.
   With payload variable `x-droid.cpuidle=1`, publishes
   `/chosen/x-droid,cpu-resume-table` (and `-entries`) and resumes secondary
   A11 cores that powered down in deep WFI back into Linux `cpu_resume` (used by
-  `0014-cpuidle-apple-a11-core-power-down.patch`). Off by default when
-  `x-droid.cpuidle=1` is not passed; note that the `src/payload.c` hunk has
-  neighbouring context from x-droid's optional `0002` CPU-parking debug patch.
+  `0014-cpuidle-apple-a11-core-power-down.patch`). Rebased cleanly onto
+  `OrchardLinux/m1n1` `f792f78ce9ca` (without x-droid's optional `0002`
+  CPU-parking debug patch).
+- `0004-xdroid-cpuidle-enable-from-bootargs.patch`
+  Also checks `/chosen/bootargs` for a whitespace-delimited `x-droid.cpuidle=1`
+  or `x-droid.cpuidle=0` token (last token wins), so `orchard run --m1n1 ...
+  --bootargs ...` and BLS `options` lines can toggle CPU deep idle without a
+  separate m1n1 payload variable. Stays off when absent.

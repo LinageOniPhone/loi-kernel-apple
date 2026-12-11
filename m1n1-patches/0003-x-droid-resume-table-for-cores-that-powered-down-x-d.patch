@@ -20,8 +20,10 @@ it at EL1 with the MMU off, as a PSCI CPU_SUSPEND resume enters the
 kernel's cpu_resume. Anything else takes the normal path.
 
 Without x-droid.cpuidle=1 nothing is published, no slot is valid and the
-reset path is the old one (a table walk that finds nothing). Compiled on
-the Mac (C and assembly); the image links on the build machine (Rust).
+reset path is the old one (a table walk that finds nothing).
+
+Rebased onto OrchardLinux/m1n1 f792f78ce9ca (without x-droid's optional
+0002 CPU-parking patch; guarded payload.c hunk with #ifndef __arm__).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -29,21 +31,21 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/chickens.c      |  19 ++++++--
  src/chickens.h      |   1 +
  src/kboot.c         |   3 ++
- src/payload.c       |   4 ++
+ src/payload.c       |   8 ++++
  src/smp.c           |   2 +
  src/start.S         |  41 ++++++++++++++++++
  src/startup.c       |   2 +
  src/xdroid_resume.c | 103 ++++++++++++++++++++++++++++++++++++++++++++
  src/xdroid_resume.h |  35 +++++++++++++++
- 10 files changed, 208 insertions(+), 3 deletions(-)
+ 10 files changed, 212 insertions(+), 3 deletions(-)
  create mode 100644 src/xdroid_resume.c
  create mode 100644 src/xdroid_resume.h
 
 diff --git a/Makefile b/Makefile
-index bb72266..14f9f31 100644
+index b11e8f1..1a8935a 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -173,6 +173,7 @@ OBJECTS := \
+@@ -177,6 +177,7 @@ OBJECTS := \
  	sio.o \
  	smc.o \
  	smp.o \
@@ -52,10 +54,10 @@ index bb72266..14f9f31 100644
  	start.o \
  	startup.o \
 diff --git a/src/chickens.c b/src/chickens.c
-index 7fd4bc2..7891ed2 100644
+index d9cb668..aaf82b7 100644
 --- a/src/chickens.c
 +++ b/src/chickens.c
-@@ -182,7 +182,7 @@ const struct midr_part_info midr_part_info_unknown = {
+@@ -218,7 +218,7 @@ const struct midr_part_info midr_part_info_unknown = {
  
  const struct midr_part_features *cpu_features = &features_unknown;
  
@@ -64,7 +66,7 @@ index 7fd4bc2..7891ed2 100644
  {
      const struct midr_part_info *midr_part_info = NULL;
      msr(OSLAR_EL1, 0);
-@@ -191,7 +191,8 @@ void init_cpu(void)
+@@ -227,7 +227,8 @@ void init_cpu(void)
      int part = FIELD_GET(MIDR_PART, midr);
      int rev = (FIELD_GET(MIDR_REV_HIGH, midr) << 4) | FIELD_GET(MIDR_REV_LOW, midr);
  
@@ -74,7 +76,7 @@ index 7fd4bc2..7891ed2 100644
  
      for (size_t i = 0; i < sizeof(midr_parts) / sizeof(midr_parts[0]); i++) {
          if (midr_parts[i].part == part) {
-@@ -203,7 +204,8 @@ void init_cpu(void)
+@@ -239,7 +240,8 @@ void init_cpu(void)
      if (!midr_part_info)
          midr_part_info = &midr_part_info_unknown;
  
@@ -84,7 +86,7 @@ index 7fd4bc2..7891ed2 100644
  
      cpu_features = midr_part_info->features;
  
-@@ -266,3 +268,14 @@ void init_cpu(void)
+@@ -302,3 +304,14 @@ void init_cpu(void)
              msr(SYS_IMP_APL_AGTCNTRDIR_EL12, 0);
      }
  }
@@ -111,7 +113,7 @@ index 50f776b..57d0718 100644
  
  #endif
 diff --git a/src/kboot.c b/src/kboot.c
-index 4830106..8c502dd 100644
+index cb85327..fa2616e 100644
 --- a/src/kboot.c
 +++ b/src/kboot.c
 @@ -3,6 +3,7 @@
@@ -120,9 +122,9 @@ index 4830106..8c502dd 100644
  #include "kboot.h"
 +#include "xdroid_resume.h"
  #include "adt.h"
- #include "apcie_nvme.h"
  #include "akf_fw.h"
-@@ -3148,6 +3149,8 @@ int kboot_prepare_dt(void *fdt)
+ #include "apcie_nvme.h"
+@@ -3499,6 +3500,8 @@ int kboot_prepare_dt(void *fdt)
          return -1;
      if (dt_set_cpus())
          return -1;
@@ -132,29 +134,33 @@ index 4830106..8c502dd 100644
          return -1;
      if (dt_set_wifi())
 diff --git a/src/payload.c b/src/payload.c
-index 9f2bbf1..373fe9a 100644
+index f7b6a9b..55723bd 100644
 --- a/src/payload.c
 +++ b/src/payload.c
-@@ -13,6 +13,7 @@
+@@ -14,6 +14,9 @@
  #include "kboot.h"
  #include "mitigations.h"
  #include "smp.h"
++#ifndef __arm__
 +#include "xdroid_resume.h"
++#endif
  #include "utils.h"
  
  #include "libfdt/libfdt.h"
-@@ -214,6 +215,9 @@ static bool check_var(u8 **p)
+@@ -244,6 +247,11 @@ static bool check_var(u8 **p)
          mitigations_configure(val);
      } else if (IS_VAR("tso=")) {
          enable_tso = val[0] == '1';
++#ifndef __arm__
 +    } else if (IS_VAR("x-droid.cpuidle=")) {
 +        /* publish the CPU resume table (xdroid_resume.c) to the kernel */
 +        xdroid_cpuidle_enable = val[0] == '1';
-     } else if (IS_VAR("x-droid.park=")) {
-         /* a hex mask of CPU indices to power down before the kernel */
-         park_mask = 0;
++#endif
+     } else if (IS_VAR("autoboot=")) {
+         autoboot = val[0] == '1';
+     } else {
 diff --git a/src/smp.c b/src/smp.c
-index 7fae70f..f01f707 100644
+index 44fbacd..8e582b0 100644
 --- a/src/smp.c
 +++ b/src/smp.c
 @@ -1,6 +1,7 @@
@@ -165,7 +171,7 @@ index 7fae70f..f01f707 100644
  #include "adt.h"
  #include "aic.h"
  #include "aic_regs.h"
-@@ -69,6 +70,7 @@ void smp_secondary_entry(void)
+@@ -82,6 +83,7 @@ void smp_secondary_entry(void)
      printf("  Index: %d (table: %p)\n\n", target_cpu, me);
  
      me->mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
@@ -233,7 +239,7 @@ index aa11e18..2562549 100644
      bl debug_putc
  
 diff --git a/src/startup.c b/src/startup.c
-index 61afe16..d70b1fa 100644
+index baa8ed2..8f91d59 100644
 --- a/src/startup.c
 +++ b/src/startup.c
 @@ -10,6 +10,7 @@
@@ -244,7 +250,7 @@ index 61afe16..d70b1fa 100644
  #include "xnuboot.h"
  
  u64 boot_args_addr;
-@@ -225,6 +226,7 @@ void _cpu_reset_c(void *stack)
+@@ -251,6 +252,7 @@ void _cpu_reset_c(void *stack)
  
      printf("\n  Stack base: %p\n", stack);
      printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));
@@ -402,3 +408,6 @@ index 0000000..afb2f1e
 +int xdroid_resume_publish(void *dt, int chosen);
 +
 +#endif
+-- 
+2.56.1
+
