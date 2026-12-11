@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrey Terekhov <42442377+andrew-terekhov@users.noreply.github.com>
+Date: Fri, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 0017] ASoC: Restore iPhone audio after system sleep
+ (MCA MCLK + cs42l75 resume)
+
+Cherry-picked from OrchardLinux/linux PR #371 (merged 2026-12-11):
+  565283500eef ASoC: apple: mca: Restore the A12's MCLK outputs on resume
+  6de0e0c86dba ASoC: cs42l75: Start the codec again after system sleep
+The A11 MCA/CS42L75 path resumes the same way; keeps the d221 card
+alive across s2idle.
+Assisted-by: LLM
+---
+diff --git a/sound/soc/apple/mca.c b/sound/soc/apple/mca.c
+index 512a4fc8427c..68e7a63881e0 100644
+--- a/sound/soc/apple/mca.c
++++ b/sound/soc/apple/mca.c
+@@ -222,6 +222,7 @@ struct mca_mclk {
+ 	struct mca_data *mca;
+ 	unsigned int pin, gen;
+ 	struct device_link **links;
++	bool on;	/* prepared: restored on resume */
+ };
+ 
+ #define MCK_ENABLE		BIT(31)
+@@ -1404,6 +1405,21 @@ static int mca_mck_write(struct mca_mclk *m, u32 val)
+ 	return readl_poll_timeout(reg, v, !(v & MCK_BUSY), 1, 1000);
+ }
+ 
++/* The generator and the port's MCLK pin: lost whenever ps_audio goes down */
++static int mca_mclk_hw_on(struct mca_mclk *m)
++{
++	struct mca_data *mca = m->mca;
++	struct mca_cluster *port = &mca->clusters[m->pin];
++	int ret;
++
++	ret = mca_mck_write(m, MCK_12MHZ);
++	if (ret)
++		return ret;
++	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
++	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
++	return 0;
++}
++
+ static int mca_mclk_prepare(struct clk_hw *hw)
+ {
+ 	struct mca_mclk *m = container_of(hw, struct mca_mclk, hw);
+@@ -1430,15 +1446,18 @@ static int mca_mclk_prepare(struct clk_hw *hw)
+ 		if (ret)
+ 			goto err;
+ 		ret = mca_mck_write(m, readl(mca->mck_base + 4 * m->gen) | MCK_ENABLE);
+-		if (ret)
++		if (ret) {
+ 			clk_disable_unprepare(nco);
++			goto err;
++		}
++		mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
++		mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
+ 	} else {
+-		ret = mca_mck_write(m, MCK_12MHZ);
++		ret = mca_mclk_hw_on(m);
++		if (ret)
++			goto err;
+ 	}
+-	if (ret)
+-		goto err;
+-	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
+-	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
++	m->on = true;
+ 	return 0;
+ err:
+ 	while (i--)
+@@ -1453,6 +1472,7 @@ static void mca_mclk_unprepare(struct clk_hw *hw)
+ 	struct mca_cluster *port = &mca->clusters[m->pin];
+ 	int i;
+ 
++	m->on = false;
+ 	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, 0);
+ 	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, 0);
+ 	if (mca->hw->mck_nco)
+@@ -1744,8 +1764,36 @@ static const struct of_device_id apple_mca_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, apple_mca_of_match);
+ 
++/*
++ * A12: system sleep powers ps_audio and the clusters down, and the PMGR MCLK
++ * generator and the switch port's MCLK pin come back at their reset values.
++ * The codec runs on that MCLK (its SPI bridge too), so give it back before
++ * the codec resumes; the codec is a consumer of this clock, so it resumes
++ * after us.
++ */
++static int apple_mca_resume(struct device *dev)
++{
++	struct mca_data *mca = dev_get_drvdata(dev);
++	unsigned int i;
++	int ret;
++
++	if (mca->hw->mck_nco)
++		return 0;
++	for (i = 0; i < mca->nmclks; i++) {
++		if (!mca->mclks[i].on)
++			continue;
++		ret = mca_mclk_hw_on(&mca->mclks[i]);
++		if (ret)
++			dev_err(dev, "MCLK pin %u not restored: %d\n", mca->mclks[i].pin, ret);
++	}
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(apple_mca_pm_ops, NULL, apple_mca_resume);
++
+ static struct platform_driver apple_mca_driver = {
+ 	.driver = {
++		.pm = pm_sleep_ptr(&apple_mca_pm_ops),
+ 		.name = "apple-mca",
+ 		.of_match_table = apple_mca_of_match,
+ 	},
+diff --git a/sound/soc/codecs/cs42l75.c b/sound/soc/codecs/cs42l75.c
+index 9479b4dc2660..808edfe53f1e 100644
+--- a/sound/soc/codecs/cs42l75.c
++++ b/sound/soc/codecs/cs42l75.c
+@@ -749,52 +749,17 @@ static void cs42l75_shutdown(void *data)
+ 	clk_disable_unprepare(cs->mclk);
+ }
+ 
+-static int cs42l75_probe(struct spi_device *spi)
++/*
++ * The whole start: reset, clocks and power, the CLP with its firmware, the
++ * speaker path. The CLP often needs more than one go, so up to three.
++ */
++static int cs42l75_start(struct cs42l75 *cs)
+ {
+-	struct device *dev = &spi->dev;
++	struct device *dev = &cs->spi->dev;
+ 	static const u8 running[] = { 2 };
+-	struct cs42l75 *cs;
+-	int ret, try;
++	int ret = 0, try;
+ 	u8 st;
+ 
+-	cs = devm_kzalloc(dev, sizeof(*cs), GFP_KERNEL);
+-	if (!cs)
+-		return -ENOMEM;
+-	cs->spi = spi;
+-	mutex_init(&cs->lock);
+-	spi_set_drvdata(spi, cs);
+-
+-	cs->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+-	if (IS_ERR(cs->reset))
+-		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
+-	/* MCLK1, which the codec runs on once it leaves its oscillator */
+-	cs->mclk = devm_clk_get(dev, "mclk");
+-	if (IS_ERR(cs->mclk))
+-		return dev_err_probe(dev, PTR_ERR(cs->mclk), "MCLK\n");
+-	/* MCLK2, for the CLP's clock doubler */
+-	cs->mclk2 = devm_clk_get(dev, "mclk2");
+-	if (IS_ERR(cs->mclk2))
+-		return dev_err_probe(dev, PTR_ERR(cs->mclk2), "MCLK2\n");
+-
+-	if (spi->max_speed_hz > CS42L75_MAX_SPI_HZ) {
+-		spi->max_speed_hz = CS42L75_MAX_SPI_HZ;
+-		ret = spi_setup(spi);
+-		if (ret)
+-			return dev_err_probe(dev, ret, "SPI setup\n");
+-	}
+-
+-	/*
+-	 * The speaker path runs through the CLP, which drives ASP1, the
+-	 * amplifiers' bus; it takes its firmware once the codec runs on MCLK
+-	 * with its power up, and its clock doubler runs from the AOP's MCLK2.
+-	 */
+-	ret = clk_prepare_enable(cs->mclk);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "MCLK\n");
+-	ret = devm_add_action_or_reset(dev, cs42l75_shutdown, cs);
+-	if (ret)
+-		return ret;
+-
+ 	for (try = 0; try < 3; try++) {
+ 		if (try) {
+ 			gpiod_set_value_cansleep(cs->reset, 1);
+@@ -834,6 +799,82 @@ static int cs42l75_probe(struct spi_device *spi)
+ 		dev_info(dev, "CLP not running (state %02x), starting the codec again\n", st);
+ 		ret = -ETIMEDOUT;
+ 	}
++	return ret;
++}
++
++/*
++ * System sleep takes the MCA's power, and with it MCLK, which the codec and
++ * its SPI bridge run on once they leave the oscillator: afterwards no read
++ * completes ("not ready"), no port clocks, neither playback nor recording.
++ * The MCA gives MCLK back first (we consume it); then start the codec over,
++ * as at probe. The firmware is cached across the sleep by the firmware core.
++ */
++static int cs42l75_suspend(struct device *dev)
++{
++	struct cs42l75 *cs = dev_get_drvdata(dev);
++
++	if (cs->reset)
++		gpiod_set_value_cansleep(cs->reset, 1);
++	return 0;
++}
++
++static int cs42l75_resume(struct device *dev)
++{
++	struct cs42l75 *cs = dev_get_drvdata(dev);
++	int ret = cs42l75_start(cs);
++
++	if (ret)
++		dev_err(dev, "codec start after resume: %d\n", ret);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(cs42l75_pm_ops, cs42l75_suspend, cs42l75_resume);
++
++static int cs42l75_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct cs42l75 *cs;
++	int ret;
++
++	cs = devm_kzalloc(dev, sizeof(*cs), GFP_KERNEL);
++	if (!cs)
++		return -ENOMEM;
++	cs->spi = spi;
++	mutex_init(&cs->lock);
++	spi_set_drvdata(spi, cs);
++
++	cs->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(cs->reset))
++		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
++	/* MCLK1, which the codec runs on once it leaves its oscillator */
++	cs->mclk = devm_clk_get(dev, "mclk");
++	if (IS_ERR(cs->mclk))
++		return dev_err_probe(dev, PTR_ERR(cs->mclk), "MCLK\n");
++	/* MCLK2, for the CLP's clock doubler */
++	cs->mclk2 = devm_clk_get(dev, "mclk2");
++	if (IS_ERR(cs->mclk2))
++		return dev_err_probe(dev, PTR_ERR(cs->mclk2), "MCLK2\n");
++
++	if (spi->max_speed_hz > CS42L75_MAX_SPI_HZ) {
++		spi->max_speed_hz = CS42L75_MAX_SPI_HZ;
++		ret = spi_setup(spi);
++		if (ret)
++			return dev_err_probe(dev, ret, "SPI setup\n");
++	}
++
++	/*
++	 * The speaker path runs through the CLP, which drives ASP1, the
++	 * amplifiers' bus; it takes its firmware once the codec runs on MCLK
++	 * with its power up, and its clock doubler runs from the AOP's MCLK2.
++	 */
++	ret = clk_prepare_enable(cs->mclk);
++	if (ret)
++		return dev_err_probe(dev, ret, "MCLK\n");
++	ret = devm_add_action_or_reset(dev, cs42l75_shutdown, cs);
++	if (ret)
++		return ret;
++
++	ret = cs42l75_start(cs);
+ 	if (!ret)
+ 		ret = devm_snd_soc_register_component(dev, &cs42l75_component, &cs42l75_dai, 1);
+ 	if (ret)
+@@ -857,6 +898,7 @@ static struct spi_driver cs42l75_driver = {
+ 	.driver = {
+ 		.name = "cs42l75",
+ 		.of_match_table = cs42l75_of_match,
++		.pm = pm_sleep_ptr(&cs42l75_pm_ops),
+ 	},
+ 	.probe = cs42l75_probe,
+ 	.id_table = cs42l75_id,

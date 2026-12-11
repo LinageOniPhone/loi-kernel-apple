@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrey Terekhov <42442377+andrew-terekhov@users.noreply.github.com>
+Date: Fri, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 0018] ASoC: Taptic Engine haptics core (AOP AmpM,
+ cs42l75 third channel, generic slot detection)
+
+Cherry-picked from OrchardLinux/linux PR #380 (merged 2026-12-11),
+adapted to this pin:
+  182765a71343 clk: apple-aop-audio: Go on with an AmpM attached before
+  bc16c18407b1 clk: apple-aop-audio: Switch the Taptic Engine's amplifier
+  721be443d529 ASoC: cs42l75: Pass a third channel to the Taptic Engine
+  9467c3b4dc6b dt-bindings: soc: apple: t8010-aop: The A12's audio DAI has the Taptic Engine
+  139e5909f745 + 2a304a7c2b1e (t8020-speakers haptics, net diff below:
+  139e5909 offered XR-only padded 4-channel playback, 2a304a7 made slot
+  detection generic; squashed here against this pin's context)
+Board file f13c912 (t8020-iphone-audio.dtsi XR slot wiring) omitted:
+absent at this pin and XR-only; d221 wires its MCA5 actuator slot via
+experiments/audio/t8015-x-audio.dtsi. d221 haptics still needs the
+actuator control path + Android vibrator wiring (future work).
+Assisted-by: LLM
+---
+diff --git a/drivers/clk/clk-apple-aop-audio.c b/drivers/clk/clk-apple-aop-audio.c
+index 447bcd84e2d8..394c45787b4a 100644
+--- a/drivers/clk/clk-apple-aop-audio.c
++++ b/drivers/clk/clk-apple-aop-audio.c
+@@ -368,7 +368,10 @@ static int aop_audio_probe(struct platform_device *pdev)
+ 	amp = audio->t8020 && of_property_present(dev->of_node, "#sound-dai-cells");
+ 	if (amp) {
+ 		ret = aop_audio_attach_dev(audio, AOP_AUDIO_DEV_AMPM, "attach AmpM");
+-		if (ret)
++		/* as mca0: attached by an earlier bind, it stays so */
++		if (ret == -EIO)
++			dev_dbg(dev, "AmpM was attached before\n");
++		else if (ret)
+ 			return ret;
+ 		ret = devm_snd_soc_register_component(dev, &aop_audio_amp_component,
+ 						      &aop_audio_amp_dai, 1);
+diff --git a/drivers/clk/clk-apple-aop-audio.c b/drivers/clk/clk-apple-aop-audio.c
+index 394c45787b4a..f93a0e8c455f 100644
+--- a/drivers/clk/clk-apple-aop-audio.c
++++ b/drivers/clk/clk-apple-aop-audio.c
+@@ -23,6 +23,12 @@
+  * amplifier's MCLK already running) and switches it on and off when its
+  * "AmpM" device's property 201 says so. That switch is an ASoC component
+  * here, so the speaker card turns the amplifier on with the stream.
++ *
++ * The same AmpManager runs the Taptic Engine's amplifier ('arc '), whose
++ * requests go to property 200 in the same form. It listens on the codec's
++ * amplifier bus like the loudspeaker, so the component offers it as a second
++ * output behind a "Haptics" switch: while that is on, a playing stream turns
++ * the actuator's amplifier on too.
+  */
+ 
+ #include <linux/clk-provider.h>
+@@ -41,6 +47,7 @@
+ #define AOP_AUDIO_PROP_MCLK		201
+ #define AOP_T8020_MCLK_RATE		24000000
+ #define AOP_AUDIO_DEV_AMPM		0x416d704d	/* 'AmpM' */
++#define AOP_AUDIO_PROP_AMP_ARC		200		/* the Taptic Engine amplifier's requests */
+ #define AOP_AUDIO_PROP_AMP_BTM		201		/* the bottom amplifier's requests */
+ #define AOP_AUDIO_AMP_REQUEST		0x10000		/* requester 1 */
+ #define AOP_AUDIO_AMP_ON		3		/* "pwrd", fully on */
+@@ -187,19 +194,25 @@ static int aop_audio_attach_dev(struct aop_audio *audio, u32 dev, const char *wh
+ 	return aop_audio_call(audio, &attach, sizeof(attach), what);
+ }
+ 
+-/* The bottom speaker amplifier on (state 3) or off (0), as iOS's AmpS */
+-static int aop_audio_amp(struct aop_audio *audio, bool on)
++/* An AmpManager amplifier on (state 3) or off (0), as iOS's AmpS */
++static int aop_audio_amp_request(struct aop_audio *audio, u32 prop, bool on,
++				 const char *what)
+ {
+ 	struct aop_audio_mclk call = {
+ 		.dev = cpu_to_le32(AOP_AUDIO_DEV_AMPM),
+-		.prop = cpu_to_le32(AOP_AUDIO_PROP_AMP_BTM),
++		.prop = cpu_to_le32(prop),
+ 		.size = cpu_to_le32(sizeof(__le32)),
+ 		.on = cpu_to_le32(AOP_AUDIO_AMP_REQUEST | (on ? AOP_AUDIO_AMP_ON : 0)),
+ 	};
+ 
+ 	aop_audio_hdr(&call.hdr, AOP_AUDIO_CALL_SET_PROP, sizeof(call));
+-	return aop_audio_call(audio, &call, sizeof(call),
+-			      on ? "bottom amplifier on" : "bottom amplifier off");
++	return aop_audio_call(audio, &call, sizeof(call), what);
++}
++
++static int aop_audio_amp(struct aop_audio *audio, bool on)
++{
++	return aop_audio_amp_request(audio, AOP_AUDIO_PROP_AMP_BTM, on,
++				     on ? "bottom amplifier on" : "bottom amplifier off");
+ }
+ 
+ static int aop_audio_amp_event(struct snd_soc_dapm_widget *w,
+@@ -218,16 +231,46 @@ static int aop_audio_amp_event(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++static int aop_audio_haptic_event(struct snd_soc_dapm_widget *w,
++				  struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct aop_audio *audio = snd_soc_component_get_drvdata(component);
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		return aop_audio_amp_request(audio, AOP_AUDIO_PROP_AMP_ARC, true,
++					     "haptic amplifier on");
++	case SND_SOC_DAPM_POST_PMD:
++		aop_audio_amp_request(audio, AOP_AUDIO_PROP_AMP_ARC, false,
++				      "haptic amplifier off");
++		return 0;
++	}
++	return 0;
++}
++
++/* Off by default: the actuator plays only what is meant for it */
++static const struct snd_kcontrol_new aop_audio_haptic_switch =
++	SOC_DAPM_SINGLE_VIRT("Switch", 1);
++
+ static const struct snd_soc_dapm_widget aop_audio_amp_widgets[] = {
+ 	SND_SOC_DAPM_AIF_IN("RX", "Playback", 0, SND_SOC_NOPM, 0, 0),
+ 	SND_SOC_DAPM_OUT_DRV_E("AMP", SND_SOC_NOPM, 0, 0, NULL, 0, aop_audio_amp_event,
+ 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+ 	SND_SOC_DAPM_OUTPUT("SPK"),
++	SND_SOC_DAPM_SWITCH("Haptics", SND_SOC_NOPM, 0, 0, &aop_audio_haptic_switch),
++	SND_SOC_DAPM_OUT_DRV_E("HAPTIC AMP", SND_SOC_NOPM, 0, 0, NULL, 0,
++			       aop_audio_haptic_event,
++			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_OUTPUT("HAPTIC"),
+ };
+ 
+ static const struct snd_soc_dapm_route aop_audio_amp_routes[] = {
+ 	{ "AMP", NULL, "RX" },
+ 	{ "SPK", NULL, "AMP" },
++	{ "Haptics", "Switch", "RX" },
++	{ "HAPTIC AMP", NULL, "Haptics" },
++	{ "HAPTIC", NULL, "HAPTIC AMP" },
+ };
+ 
+ static const struct snd_soc_component_driver aop_audio_amp_component = {
+diff --git a/sound/soc/codecs/cs42l75.c b/sound/soc/codecs/cs42l75.c
+index 9479b4dc2660..00cda2cb9f47 100644
+--- a/sound/soc/codecs/cs42l75.c
++++ b/sound/soc/codecs/cs42l75.c
+@@ -298,6 +298,9 @@ static int cs42l75_wake(struct cs42l75 *cs)
+ 	return 0;
+ }
+ 
++/* Router sources: ASP3 RX channel n (ch8 0x3a and ch9 0x3b feed the mixer) */
++#define CS42L75_SRC_ASP3_RX(n)	(0x32 + (n))
++
+ struct cs42l75_op {
+ 	char kind;	/* 'W' write, 'M' update, 'R' read, 'B' bridge init */
+ 	u32 reg;
+@@ -353,6 +356,16 @@ static const struct cs42l75_op cs42l75_speaker_ops[] = {
+ 	{ 'M', 0x010004, 0x20, 0x20 },			/* mixer on */
+ 	{ 'W', 0x320001, 0, 0x58 }, { 'W', 0x320000, 0, 0x59 },
+ 	{ 'W', 0x41000a, 0, 0x0d },
++	/*
++	 * The Taptic Engine: the SoC's third channel (ASP3 RX ch7, slot 14 at
++	 * bit clock 224) straight to ASP1 TX ch2 at bit clock 0xa0 (slot 10),
++	 * where the AOP's 'arc ' amplifier listens (its RX location in the AOP
++	 * firmware's amplifier table). The actuator's amplifier is the AOP's
++	 * to switch; here it only gets its samples.
++	 */
++	{ 'W', 0x460007, 0, 0xe0 }, { 'W', 0x460011, 0, 0x05 },
++	{ 'W', 0x320002, 0, CS42L75_SRC_ASP3_RX(7) },
++	{ 'W', 0x410002, 0, 0xa0 }, { 'W', 0x41000c, 0, 0x0d },
+ 	/* tdmC(TopS) */
+ 	{ 'W', 0x410014, 0, 0x04 }, { 'M', 0x010009, 0x03, 0x03 },
+ 	{ 'R', 0x030006 }, { 'R', 0x030005 },
+diff --git a/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml b/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
+index 3e998fd5358a..3ef6368ac654 100644
+--- a/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
++++ b/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
+@@ -201,7 +201,8 @@ properties:
+       "#sound-dai-cells":
+         const: 0
+         description:
+-          A12 only. The speaker amplifier the firmware runs, as a DAI.
++          A12 only. The amplifiers the firmware runs, the bottom speaker's
++          and the Taptic Engine's, as a DAI.
+ 
+     required:
+       - compatible
+diff --git a/sound/soc/apple/t8020-speakers.c b/sound/soc/apple/t8020-speakers.c
+index 21a013de6d2a..ace5a82fd2d7 100644
+--- a/sound/soc/apple/t8020-speakers.c
++++ b/sound/soc/apple/t8020-speakers.c
+@@ -25,6 +25,7 @@
+  *	};
+  */
+ 
++#include <linux/bitops.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -113,6 +114,62 @@ static int t8020_speakers_fe_startup(struct snd_pcm_substream *substream)
+ 					    2, SPEAKERS_MAX_PERIODS);
+ }
+ 
++/*
++ * The Taptic Engine's channel: on the A12 iPhones (XR, XS and XS Max,
++ * t8020-iphone-audio.dtsi) the SoC sends it in a third TX slot after the
++ * speakers' two, and the codec passes it on to the actuator's amplifier.
++ * The device tree's cpu TX mask says so: three adjacent 16-bit slots with a
++ * free slot below them.
++ */
++static bool t8020_speakers_has_haptics(const struct t8020_speakers *sp)
++{
++	unsigned int mask = sp->cpu_tx_mask;
++	unsigned int first;
++
++	if (hweight32(mask) != 3 || sp->slot_width != 16)
++		return false;
++	first = __ffs(mask);
++	return first > 0 && mask == GENMASK(first + 2, first);
++}
++
++/*
++ * A leading pad in the free slot below the three makes the haptic stream
++ * four S16 samples per frame, keeping the MCA channels aligned. Keep the
++ * original slots for applications opening fewer channels.
++ */
++static int haptic_set_tx_slots(struct snd_pcm_substream *substream, bool padded)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct t8020_speakers *sp = snd_soc_card_get_drvdata(rtd->card);
++	unsigned int pad = BIT(__ffs(sp->cpu_tx_mask) - 1);
++	unsigned int mask = sp->cpu_tx_mask | (padded ? pad : 0);
++
++	return snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_cpu(rtd, 0), mask,
++					sp->cpu_rx_mask ?: BIT(sp->slots) - 1,
++					sp->slots, sp->slot_width);
++}
++
++static int haptic_speakers_startup(struct snd_pcm_substream *substream)
++{
++	int ret = t8020_speakers_fe_startup(substream);
++
++	if (ret < 0)
++		return ret;
++	/* MCA derives the channel-count constraint from this mask at open. */
++	return haptic_set_tx_slots(substream, true);
++}
++
++static int haptic_speakers_hw_params(struct snd_pcm_substream *substream,
++				     struct snd_pcm_hw_params *params)
++{
++	return haptic_set_tx_slots(substream, params_channels(params) == 4);
++}
++
++static const struct snd_soc_ops haptic_speakers_ops = {
++	.startup = haptic_speakers_startup,
++	.hw_params = haptic_speakers_hw_params,
++};
++
+ static const struct snd_soc_ops t8020_speakers_fe_ops = {
+ 	.startup = t8020_speakers_fe_startup,
+ };
+@@ -319,6 +376,10 @@ static int t8020_speakers_probe(struct platform_device *pdev)
+ 		fe->dai_fmt = SPEAKERS_FMT | SND_SOC_DAIFMT_CBC_CFC;
+ 	fe->init = t8020_speakers_fe_init;
+ 	fe->ops = &t8020_speakers_fe_ops;
++	if (t8020_speakers_has_haptics(sp)) {
++		fe->ops = &haptic_speakers_ops;
++		sp->card.components = "cfg-haptic-pcm:4";
++	}
+ 	fe->trigger[0] = SND_SOC_DPCM_TRIGGER_POST;
+ 	/* offer only the sample formats the amplifiers take (16 and 24 bits) */
+ 	fe->dpcm_merged_format = 1;
