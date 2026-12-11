@@ -87,9 +87,21 @@
 		apple,tdm-slot-width = <16>;
 		apple,codec-clock-provider;
 
+		/*
+		 * SoC TX slots 12+13 are the speakers (codec ASP3 RX ch8/ch9,
+		 * bit clocks 192/208). Slot 14 is the Taptic Engine: codec ASP3
+		 * RX ch7 (bit clock 224, cs42l75 speaker ops) goes raw to ASP1 TX
+		 * ch2 at bit clock 160 (slot 10), the RX slot in byte 2 of
+		 * spkamp-config_arc (0x0a). Three adjacent slots make
+		 * t8020-speakers offer a padded 4xS16 PCM (cfg-haptic-pcm:4,
+		 * slots 11..14); 1- and 2-channel streams are cropped by the MCA
+		 * to slots 12+13, so stereo is unchanged. The arc amplifier only
+		 * plays while "Haptics Switch" (aop-spuapp, off by default) is on
+		 * and a stream runs; see ../haptics/README.md.
+		 */
 		cpu {
 			sound-dai = <&mca 8>, <&mca 0>;
-			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0>;
+			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 1>;
 		};
 
 		codec {

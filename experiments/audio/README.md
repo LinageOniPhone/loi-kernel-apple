@@ -28,6 +28,6 @@ card 0 device 2. The vendor audio policy and APEX patch preserve the
 explicit capture address. Verify with Android AudioTrack and AudioRecord
 while checking the corresponding PCM hw_params and standby state.
 
-The default device tree keeps the tested stereo TX mask. See
-[the haptics experiment](../haptics/README.md) for the separate third-slot
-test. The amplifier switch defaults to off.
+The audio tree reserves TX slots 12 and 13 for stereo and slot 14 for the
+[Taptic diagnostic](../haptics/README.md). The amplifier switch defaults
+to off. Verify stereo on hardware before testing the third slot.

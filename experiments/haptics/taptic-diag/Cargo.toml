@@ -1,0 +1,17 @@
+[package]
+name = "taptic-diag"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Bounded Taptic Engine test pulse for the iPhone X (d221) speaker card's haptic slot"
+
+# Standalone: not a member of loi-kbuild's package.
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

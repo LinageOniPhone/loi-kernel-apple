@@ -3,50 +3,127 @@
 ## What the hardware and ADT say (iOS 16.7.16)
 
 - The Taptic Engine is driven as audio. There is no PWM or force-feedback
-  device. The actuator amplifier is the AOP SPUApp's `arc` amplifier
-  (`spkamp-config_arc`, already in `experiments/audio/t8015-x-audio.dtsi` as
-  `apple,arc-config`). The CS42L75 codec owns `haptic_master` →
-  `mca5a/audio-haptic` (`audio-data,actuator`, 48 kHz, `data-sources` slot
-  byte 0x0a), along with `haptics_session`, `haptics_reconfigure` and
+  device. The actuator's amplifier is the AOP SPUApp `arc` amplifier
+  (`spkamp-config_arc`, carried as `apple,arc-config` in
+  `experiments/audio/t8015-x-audio.dtsi`). The CS42L75 codec owns
+  `haptic_master` → `mca5a/audio-haptic` (`audio-data,actuator`, 48 kHz),
+  along with `haptics_session`, `haptics_reconfigure` and
   `travel_gain_scalar`.
-- Patch 0018 (Orchard A12) sends the haptic samples as a third speaker TX
-  slot. The codec forwards ASP3 RX ch7 to ASP1 TX slot 10, where the `arc`
-  amplifier listens. `t8020-speakers` then offers a padded 4×S16 PCM
+- Patch 0018 (from Orchard's A12 work) sends the haptic samples in a third
+  speaker TX slot. The codec forwards that slot to the bus where the `arc`
+  amplifier listens. `t8020-speakers` offers a padded 4×S16 PCM
   (`cfg-haptic-pcm:4`) when the cpu TX mask is three adjacent 16-bit slots.
+- Patch 0021 adds the A11 `Haptics` DAPM switch to the SPUApp bottom-amp
+  component. The switch is off at boot. While it is on, a running stream puts
+  `arc` in PLAY.
 
-## Kernel: `patches/0021-soc-apple-aop-spuapp-taptic-engine-amplifier.patch`
+## Routing on d221 (checked by `routing-check.py`)
 
-On A11 nothing ever switched the `arc` amplifier on. The A12 code path
-(AmpManager in `clk-apple-aop-audio`) is `t8020`-only. 0021 adds a
-`Haptics` DAPM switch to the SPUApp bottom-amp component. The switch is off
-by default. While it is on, a playing stream puts `arc` in PLAY. It is the A11
-counterpart of Orchard's bc16c18407b1. It builds with `W=1` and no warnings,
-and `git apply --check` passes against `out/linux`. It is not tested on
-hardware.
+```
+SoC MCA2 TX slot 14 ─▶ CS42L75 ASP3 RX ch7 (bit clock 224 = 14×16)
+                     ─▶ router 0x320002 = ASP3_RX(7), raw, no CLP
+                     ─▶ ASP1 TX ch2 (bit clock 0xa0 = slot 10)
+                     ─▶ SPUApp 'arc' amplifier, RX slot = spkamp-config_arc[2] = 0x0a
+```
 
-## Needed from the audio DT owner (not changed here)
+The evidence is consistent across three independent sources:
 
-In `t8015-x-audio.dtsi`, the `sound/cpu` TX mask must become three adjacent
-slots, `<0 0 0 0 0 0 0 0 0 0 0 0 1 1 1>`, so the haptic PCM appears. Do this
-only after the 2-ch speaker path is validated.
+| Link | Source | Value |
+| --- | --- | --- |
+| Speaker slots | DT mask, codec ASP3 RX ch8/ch9 | 12 / 13 (unchanged) |
+| Haptic slot in | codec op `0x460007 = 0xe0` | slot 14 |
+| Haptic slot out | codec op `0x410002 = 0xa0` | ASP1 slot 10 |
+| `arc` RX slot | ADT `spkamp-config_arc` byte 2 | `0x0a` = 10 ✓ |
+| `btmspk` RX slot | ADT `spkamp-config_btmspk` byte 2 | `0x00` = ASP1 TX ch0 (mixer, tested) ✓ |
+| Sense slots | config bytes 0/1 (arc 2/3, btm 5/6) | no collision with slot 10 ✓ |
+
+`spkamp-config_arc_p1` has RX slot 8. The default `arc` blob is what the DT
+carries.
+
+**How this differs from iOS:** ADT `routing-source_clp_asp_tx` (LE bytes
+`59 58 1e 1f 00 14 1a 1b 1c 1d`, one per ASP1 TX channel) matches Linux's
+mixer sources on ch0 and ch1 (0x59, 0x58) exactly. For ch2, iOS feeds `arc`
+from `0x1e`, a CLP DSP output, so the Callan firmware's protection, parking
+and calibration sit in that path. Linux routes the SoC slot to the amplifier
+raw. The path is electrically valid, but it is **unprotected**, which is why
+`taptic-diag` enforces hard limits.
+
+## DT change: 3-slot TX mask
+
+`t8015-x-audio.dtsi` `sound/cpu` `dai-tdm-slot-tx-mask` is now
+`<0 0 0 0 0 0 0 0 0 0 0 0 1 1 1>` (slots 12, 13, 14). The stereo path keeps
+its tested behaviour:
+
+| Stream | Mask at hw_params | MCA crop → slots |
+| --- | --- | --- |
+| 1 ch | 12–14 | 12 |
+| 2 ch (Android HAL) | 12–14 | **12, 13 (unchanged)** |
+| 3 ch | 12–14 | 12, 13, 14 |
+| 4 ch (haptic PCM) | 11–14 (pad 11) | 11, 12, 13, 14; ch3 = slot 14 |
+
+At open, the FE channel constraint becomes 1..4 instead of 1..2. Android's
+audio policy is stereo (`primary_audio_policy_configuration.xml`), so the HAL
+is unaffected.
+
+## `taptic-diag`: the bounded test tool
+
+`taptic-diag/` is a static aarch64-musl binary with no dependencies. It uses
+raw ALSA ioctls, and its uapi layout is checked against `<sound/asound.h>`.
+
+| Command | Device effect |
+| --- | --- |
+| `plan`, `wav PATH`, `abi` | none |
+| `check` | Read-only. Checks that a card advertises `cfg-haptic-pcm:4`, that `Haptics Switch` exists and is **off**, and that `pcmC0D0p` refines 2ch and 4ch S16 48 kHz. The PCM is opened non-blocking (EBUSY if the HAL holds it, never stolen) and plays nothing. |
+| `reset` | Writes `Haptics Switch` = 0 only. |
+| `pulse --arm` | Runs `check`, sets the switch on, plays **one** pulse, sets the switch off, and verifies it is off. |
+
+Hard limits (rejected at parse, exit 2): ≤ 100 ms, ≤ −12 dBFS, 50–300 Hz,
+raised-cosine ramps ≥ 1 ms. Default: 170 Hz, 20 ms, −20 dBFS (peak 3276),
+3 ms ramps. Only channel 3 (slot 14) is non-zero. 10 ms of silence comes
+before the pulse and 40 ms after it. There is a 2 s cooldown
+(`/data/local/tmp/taptic-diag.last`), stamped before playback. SIGINT, SIGTERM
+and SIGHUP drop the stream, and the switch is restored on every path. The tool
+refuses to start if the switch is already on.
+
+### Host tests
+
+```sh
+# from loi-workspace; touches no device
+sh loi-kernel-apple/experiments/haptics/test.sh            # out/linux, out/audio-haptics-work/taptic-test
+```
+
+The script runs the unit tests (bounds, waveform, parsing, cooldown, WAV,
+uapi sizes), compares the ABI against the host headers, and does a static
+aarch64 build (`rust-lld`, like loi-agent). It then builds the d221 audio DTB
+and runs `routing-check.py`, which models 0018's detection and padding and
+mca.c's crop, and checks the codec ops, the SPUApp blobs and the 0019/0021
+presence.
 
 ## On-device validation order (for whoever boots it)
 
-1. With the 3-slot mask: confirm `cfg-haptic-pcm:4` in the card components.
-   Plain 2-ch playback must still work, with the `Haptics` switch off.
-2. `tinymix 'Haptics Switch' 1`. Play a short, low-amplitude 4-ch S16 buffer
-   at 48 kHz with only channel 3 non-zero (for example 20 ms of a 170 Hz
-   sine at -20 dBFS). Check the SPUApp `arc` state messages in dmesg.
-3. Only then write an Android vibrator HAL.
+Boot with `--usb-console`. The binary is `out/audio-haptics-work/taptic-test/taptic-diag`.
 
-## Android vibrator HAL: blocked
+1. Run plain stereo playback first (Android AudioTrack or the HAL as usual).
+   It must sound unchanged. `taptic-diag check` must pass.
+2. Run `taptic-diag pulse --arm` (defaults). Check dmesg for the SPUApp `arc`
+   PLAY and OFF lines, and feel for a single short tick.
+3. Only if that is clean, try `--dbfs -16` or `--ms 40`. Stay within the
+   tool's bounds.
+4. If anything misbehaves, run `taptic-diag reset`. Removing the third mask
+   bit restores the old card exactly.
 
-- The haptic channel shares the speaker PCM, so a vibrator service would have
-  to go through the audio HAL. Opening the PCM device directly would fight
-  the audio HAL. The alternative is a dedicated MCA5 (SIO 0x78) DAI. iOS
-  uses that path, but its codec routing on A11 is unknown.
-- The Callan amplitude and calibration tuning (`TCal`, `PSCl`,
-  `haptics-coefficients`, `parking_config`) is not modelled. Effects would
-  be uncalibrated PCM.
-- `bridges/subsystems.toml` keeps `haptics` as `withheld`. That is still
-  correct.
+## Known limitations
+
+- The path is raw, with no CLP or Callan protection. Calibration (`TCal`,
+  `PSCl`, `haptics-coefficients`), parking and thermal budget are not
+  modelled. Output amplitude is uncalibrated.
+- If the switch is left on (only possible via a manual `tinymix` write),
+  ordinary 2-ch playback powers `arc` while slot 14 is not driven by DMA.
+  What the MCA puts in a masked slot (zero or hi-Z) is unverified.
+  `taptic-diag` refuses to run in that state, and `reset` clears it.
+- The haptic channel shares the speaker PCM. A vibrator HAL would have to
+  share it with the audio HAL, or use a dedicated MCA5 (SIO 0x78) DAI, which
+  is what iOS uses and whose A11 codec routing is unknown.
+  `bridges/subsystems.toml` keeps `haptics` as `withheld`.
+- Never tested on hardware. The SoC→codec→`arc` chain is inferred from
+  source and ADT agreement, not from a capture.
