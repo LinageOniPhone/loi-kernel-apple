@@ -89,7 +89,7 @@ new file mode 100644
 index 000000000..109222269
 --- /dev/null
 +++ b/drivers/usb/gadget/android_configfs_uevent.c
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,340 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright 2011-2024 Google LLC
@@ -326,6 +326,12 @@ index 000000000..109222269
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&opts_lock, flags);
++	/* Non-configfs gadgets (e.g. g_serial) never call android_device_create(),
++	 * leaving opts->dev NULL and opts->work uninitialized. */
++	if (!opts->dev) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return;
++	}
 +	// Don't send the uevent if connected state is not changed
 +	if (opts->connected != connected) {
 +		opts->connected = connected;
@@ -340,6 +346,10 @@ index 000000000..109222269
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&opts_lock, flags);
++	if (!opts->dev) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return;
++	}
 +	// Don't send the uevent if configure state is not changed
 +	if (opts->configured != configured) {
 +		opts->configured = configured;
