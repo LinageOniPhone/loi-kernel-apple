@@ -1,0 +1,71 @@
+From: LOI Project <loi@localhost>
+Subject: [PATCH] drm/imagination: pvr_apple_t8015: drop unconditional 2ms write-out sleep
+
+Inspired by / Ported from martepato/x-droid (kernel/powervr-t8015/pvr_apple.c).
+
+OrchardLinux's pvr_apple_t8015_write_out() had an unconditional
+usleep_range(2000, 2500) after polling G10P_RGX_CACHE_STATUS bit 0.
+On multi-pass 3D workloads (where patch 0006 already waits for firmware
+retirement via pvr_apple_frag_retired_seq before calling write_out),
+sleeping 2-2.5 ms on every compute/fragment completion caps frame rate.
+
+Add explicit wmb()/rmb() barriers around the cache write-out poll and
+replace the unconditional 2-2.5 ms sleep with a writable module parameter
+powervr.writeout_delay_us (default 0, live-tunable via sysfs).
+
+---
+ drivers/gpu/drm/imagination/pvr_apple_t8015.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_t8015.c b/drivers/gpu/drm/imagination/pvr_apple_t8015.c
+index c14b7355d..037121650 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_t8015.c
++++ b/drivers/gpu/drm/imagination/pvr_apple_t8015.c
+@@ -34,6 +34,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/moduleparam.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/sizes.h>
+@@ -599,24 +600,36 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
+ 		dev_err(apple_dev(apple), "GPU MMU invalidation did not complete: %#x\n", inval);
+ }
+ 
++static unsigned int t8015_writeout_delay_us;
++module_param_named(writeout_delay_us, t8015_writeout_delay_us, uint, 0644);
++MODULE_PARM_DESC(writeout_delay_us,
++		 "Apple A11: extra delay in us after cache write-out status bit 0 (default 0)");
++
+ /*
+  * The stores of a finished compute or fragment job are not in memory until
+- * the host sends cache command 0x40: wait for the status' bit 0, then 2 ms,
+- * as the data can land after it.
++ * the host sends cache command 0x40 and polls status bit 0. Fragment jobs
++ * already wait for firmware retirement (pvr_apple_frag_retired_seq) before
++ * calling write_out, so an unconditional 2 ms sleep is unnecessary; an
++ * optional writeout_delay_us parameter allows live tuning on hardware.
+  */
+ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
+ {
+ 	struct pvr_device *pvr_dev = apple->pvr_dev;
++	unsigned int delay;
+ 	u64 status;
+ 	int err;
+ 
+ 	if (!pvr_apple_t8015_rgx_up(apple))
+ 		return -EAGAIN;
+ 	pvr_cr_write32(pvr_dev, G10P_RGX_CACHE_CMD, G10P_CACHE_WRITE_OUT);
++	wmb();
+ 	udelay(10);
+ 	err = read_poll_timeout(pvr_cr_read64, status, status & 1, 10, 10000, false, pvr_dev,
+ 				G10P_RGX_CACHE_STATUS);
+-	usleep_range(2000, 2500);
++	rmb();
++	delay = READ_ONCE(t8015_writeout_delay_us);
++	if (delay)
++		usleep_range(delay, delay + max(delay / 4, 50U));
+ 	return err;
+ }
+ 

@@ -1,0 +1,1164 @@
+From: Lee Jones <joneslee@google.com>
+Subject: [PATCH] ANDROID: usb gadget configfs uevent and memfd ashmem ioctl shim
+
+Ported from martepato/x-droid (rebased from AOSP kernel/common-patches android-mainline):
+- kernel/android-patches/0001-ANDROID-usb-gadget-configfs-Add-Uevent-to-notify-use.patch
+- kernel/android-patches/0002-ANDROID-mm-memfd-ashmem-shim-Introduce-shim-layer.patch
+- kernel/android-patches/0003-ANDROID-mm-shmem-Use-memfd-ashmem-shim-ioctl-handler.patch
+
+Adds CONFIG_ANDROID_USB_CONFIGFS_UEVENT (/sys/class/android_usb/android0/state
+and USB_STATE=* uevents for Android UsbDeviceManager/adbd) and
+CONFIG_MEMFD_ASHMEM_SHIM (ashmem ioctl compatibility layer wired into
+shmem_file_operations).
+
+---
+ Documentation/ABI/testing/sysfs-class-android_usb |  16 ++
+ drivers/usb/gadget/Kconfig                        |  11 +
+ drivers/usb/gadget/Makefile                       |   1 +
+ drivers/usb/gadget/android_configfs_uevent.c      | 328 ++++++++++++++++++++++
+ drivers/usb/gadget/android_configfs_uevent.h      | 150 ++++++++++
+ drivers/usb/gadget/composite.c                    |   7 +
+ drivers/usb/gadget/configfs.c                     |  24 +-
+ include/linux/usb/android_configfs_uevent.h       |  58 ++++
+ include/linux/usb/composite.h                     |   3 +
+ mm/Kconfig                                        |  12 +
+ mm/Makefile                                       |   1 +
+ mm/memfd-ashmem-shim-internal.h                   |  52 ++++
+ mm/memfd-ashmem-shim.c                            | 213 ++++++++++++++
+ mm/memfd-ashmem-shim.h                            |  21 ++
+ mm/shmem.c                                        |  19 ++
+ 15 files changed, 915 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-class-android_usb b/Documentation/ABI/testing/sysfs-class-android_usb
+new file mode 100644
+index 000000000..3f8131e2b
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-class-android_usb
+@@ -0,0 +1,16 @@
++Android USB devices (eg. /sys/class/android_usb/android0/)
++
++What:		/sys/class/android_usb/<android_device>/state
++Date:		Feb 2024
++Contact:	Neill Kapron <nkapron@google.com>
++Description:
++		The state of the USB connection. This attribute is likely
++		redundant with the /sys/class/UDC/state attribute, and should
++		be deprecated/removed when userspace can be refactored.
++		Change on the state will also generate uevent KOBJ_CHANGE on
++		the port with the new state included in the message as
++		"USB_STATE=<STATE>". Note this is not the correct usage of
++		uevents, but necessary due to the requirement to maintaine
++		userspace API compatibility.
++
++		Valid values: CONNECTED, DISCONNECTED, CONFIGURED
+diff --git a/drivers/usb/gadget/Kconfig b/drivers/usb/gadget/Kconfig
+index 76521555e..56efb825b 100644
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -237,6 +237,17 @@ config USB_CONFIGFS
+ 	  appropriate symbolic links.
+ 	  For more information see Documentation/usb/gadget_configfs.rst.
+ 
++config ANDROID_USB_CONFIGFS_UEVENT
++	bool "Uevent notification of Gadget State"
++	depends on USB_CONFIGFS
++	help
++	  Enable uevent notifications to userspace when gadget state changes.
++	  The gadget can be in any of the following three states:
++	  "CONNECTED", "DISCONNECTED" or "CONFIGURED".
++	  Additionally, selecting this will create the android_usb class of
++	  devices, including a "state" attribute for the android_device which
++	  shows the gadget state.
++
+ config USB_CONFIGFS_SERIAL
+ 	bool "Generic serial bulk in/out"
+ 	depends on USB_CONFIGFS
+diff --git a/drivers/usb/gadget/Makefile b/drivers/usb/gadget/Makefile
+index 33f1ef91b..370b39303 100644
+--- a/drivers/usb/gadget/Makefile
++++ b/drivers/usb/gadget/Makefile
+@@ -8,5 +8,6 @@ subdir-ccflags-$(CONFIG_USB_GADGET_VERBOSE)	+= -DVERBOSE_DEBUG
+ obj-$(CONFIG_USB_LIBCOMPOSITE)	+= libcomposite.o
+ libcomposite-y			:= usbstring.o config.o epautoconf.o
+ libcomposite-y			+= composite.o functions.o configfs.o u_f.o
++libcomposite-$(CONFIG_ANDROID_USB_CONFIGFS_UEVENT) += android_configfs_uevent.o
+ 
+ obj-$(CONFIG_USB_GADGET)	+= udc/ function/ legacy/
+diff --git a/drivers/usb/gadget/android_configfs_uevent.c b/drivers/usb/gadget/android_configfs_uevent.c
+new file mode 100644
+index 000000000..109222269
+--- /dev/null
++++ b/drivers/usb/gadget/android_configfs_uevent.c
+@@ -0,0 +1,328 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright 2011-2024 Google LLC
++ */
++#include "android_configfs_uevent.h"
++#include <linux/device.h>
++#include <linux/device/class.h>
++#include <linux/err.h>
++#include <linux/kdev_t.h>
++#include <linux/spinlock.h>
++
++static struct android_uevent_opts *android_opts;
++
++static DEFINE_SPINLOCK(opts_lock);
++static DEFINE_IDA(android_ida);
++
++static void android_work(struct work_struct *data)
++{
++	struct android_uevent_opts *opts = container_of(data,
++			struct android_uevent_opts, work);
++
++	char *disconnected_strs[2] = { "USB_STATE=DISCONNECTED", NULL };
++	char *connected_strs[2] = { "USB_STATE=CONNECTED", NULL };
++	char *configured_strs[2] = { "USB_STATE=CONFIGURED", NULL };
++	unsigned long flags;
++	bool disconnected = false;
++	bool connected = false;
++	bool configured = false;
++	bool uevent_sent = false;
++	struct device *dev;
++
++	/*
++	 * I believe locking is important due to the fact that we are checking
++	 * several conditions here, and if the state changes after checking one
++	 * we could potentially drop a uevent to userspace. Additionally, we
++	 * want to prevent teardown until after events are sent.
++	 */
++	spin_lock_irqsave(&opts_lock, flags);
++
++	/*
++	 * If the device does not exist, it means we were torn down after
++	 * scheduling this work, but before the work ran, so return to prevent
++	 * use after free.
++	 */
++	if (!opts->dev) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return;
++	}
++
++	/*
++	 * Cache the dev pointer in the locked area incase it gets cleared by
++	 * android_device_destroy() after we release the lock. The call to
++	 * flush_work in the cleanup path ensures we finish our work prior to
++	 * destroying the dev which we have cached the pointer to. Ideally,
++	 * this would be handled differently (using reference counting), but
++	 * for now this should work.
++	 */
++	dev = opts->dev;
++
++	if (opts->connected != opts->sw_connected) {
++		if (opts->connected)
++			connected = true;
++		else
++			disconnected = true;
++		opts->sw_connected = opts->connected;
++	}
++	if (opts->configured)
++		configured = true;
++
++	spin_unlock_irqrestore(&opts_lock, flags);
++
++	/*
++	 * This is an abuse of uevents, however the android userspace parses
++	 * the uevent string for information instead of reading the state from
++	 * sysfs entries. This is one of several things about this driver which
++	 * would need to change to upstream it. In an attempt to keep the
++	 * exising userspace api unmodified until either an upstream solution
++	 * is implemented or this functionality is otherwise replaced, leave
++	 * the pre-existing logic in place.
++	 */
++	if (connected) {
++		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
++				       connected_strs)) {
++			dev_err(dev, "Failed to send connected uevent\n");
++		} else {
++			dev_dbg(dev, "sent uevent %s\n", connected_strs[0]);
++			uevent_sent = true;
++		}
++	}
++
++	if (configured) {
++		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
++					configured_strs)) {
++			dev_err(dev, "Failed to send configured uevent\n");
++		} else {
++			dev_dbg(dev, "sent uevent %s\n", configured_strs[0]);
++			uevent_sent = true;
++		}
++	}
++
++	if (disconnected) {
++		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
++					disconnected_strs)) {
++			dev_err(dev, "Failed to send disconnected uevent\n");
++		} else {
++			dev_dbg(dev, "sent uevent %s\n", disconnected_strs[0]);
++			uevent_sent = true;
++		}
++	}
++
++	if (!uevent_sent) {
++		/*
++		 * This is an odd case, but not necessarily an error- the state
++		 * of the device may have changed since the work was scheduled,
++		 * and if the state changed, there is likely another scheduled
++		 *  work which will send a uevent.
++		 */
++		dev_dbg(dev, "did not send uevent\n");
++	}
++}
++
++static ssize_t state_show(struct device *pdev,
++		struct device_attribute *attr,
++		char *buf)
++{
++	struct android_uevent_opts *opts = dev_get_drvdata(pdev);
++	char *state = "DISCONNECTED";
++
++	if (opts->configured)
++		state = "CONFIGURED";
++	else if (opts->connected)
++		state = "CONNECTED";
++
++	return sysfs_emit(buf, "%s\n", state);
++}
++static DEVICE_ATTR_RO(state);
++
++static struct attribute *android_usb_attrs[] = {
++	&dev_attr_state.attr,
++	NULL,
++};
++
++ATTRIBUTE_GROUPS(android_usb);
++
++static struct class android_usb_class = {
++	.name = "android_usb",
++	.dev_groups = android_usb_groups,
++};
++
++int android_class_create(void)
++{
++	return class_register(&android_usb_class);
++}
++EXPORT_SYMBOL_GPL(android_class_create);
++
++void android_class_destroy(void)
++{
++	class_unregister(&android_usb_class);
++}
++EXPORT_SYMBOL_GPL(android_class_destroy);
++
++int android_device_create(struct android_uevent_opts *opts)
++{
++	unsigned long flags;
++	struct device *dev;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	INIT_WORK(&opts->work, android_work);
++
++	opts->device_id = ida_alloc(&android_ida, GFP_ATOMIC);
++	//Unlock prior to calling device_create() since it may sleep
++	spin_unlock_irqrestore(&opts_lock, flags);
++	if (opts->device_id < 0)
++		return opts->device_id;
++
++	dev = device_create(&android_usb_class, NULL, MKDEV(0, 0),
++			       opts, "android%d", opts->device_id);
++
++	spin_lock_irqsave(&opts_lock, flags);
++	if (IS_ERR(dev)) {
++		ida_free(&android_ida, opts->device_id);
++		opts->device_id = -1;
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return PTR_ERR(dev);
++	}
++	opts->dev = dev;
++	ida_init(&opts->function_ida);
++	if (!android_opts)
++		android_opts = opts;
++	spin_unlock_irqrestore(&opts_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(android_device_create);
++
++void android_device_destroy(struct android_uevent_opts *opts)
++{
++	unsigned long flags;
++	struct device *dev;
++
++	/*
++	 * This scheme is used to safely cleanup any remaining work. Once
++	 * opts->dev is set to NULL, any newly scheduled work will return
++	 * after getting the lock and checking for NULL. Any currently
++	 * running work finishes with the flush_work (the worker caches
++	 * opts->dev so it can continue), before we free the device.
++	 *
++	 * Ideally, this cleanup would be handled via reference counting, but
++	 * there are nuances around device destroy (or the fact that we are
++	 * currently statically allocating opts) which prevent this from
++	 * being implemented without a significant refactor.
++	 */
++	spin_lock_irqsave(&opts_lock, flags);
++	dev = opts->dev;
++	opts->dev = NULL;
++	spin_unlock_irqrestore(&opts_lock, flags);
++
++	flush_work(&opts->work);
++
++	spin_lock_irqsave(&opts_lock, flags);
++	if (opts->device_id >= 0)
++		ida_free(&android_ida, opts->device_id);
++
++	android_opts = NULL;
++	ida_destroy(&opts->function_ida);
++	device_destroy(dev->class, dev->devt);
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++EXPORT_SYMBOL_GPL(android_device_destroy);
++
++static void __android_set_connected(struct android_uevent_opts *opts,
++		bool connected)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	// Don't send the uevent if connected state is not changed
++	if (opts->connected != connected) {
++		opts->connected = connected;
++		schedule_work(&opts->work);
++	}
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++
++static void __android_set_configured(struct android_uevent_opts *opts,
++		bool configured)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	// Don't send the uevent if configure state is not changed
++	if (opts->configured != configured) {
++		opts->configured = configured;
++		schedule_work(&opts->work);
++	}
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++
++void android_set_connected(struct android_uevent_opts *opts)
++{
++	__android_set_connected(opts, true);
++}
++EXPORT_SYMBOL_GPL(android_set_connected);
++
++void android_set_disconnected(struct android_uevent_opts *opts)
++{
++	__android_set_connected(opts, false);
++}
++EXPORT_SYMBOL_GPL(android_set_disconnected);
++
++void android_set_configured(struct android_uevent_opts *opts)
++{
++	__android_set_configured(opts, true);
++}
++EXPORT_SYMBOL_GPL(android_set_configured);
++
++void android_set_unconfigured(struct android_uevent_opts *opts)
++{
++	__android_set_configured(opts, false);
++}
++EXPORT_SYMBOL_GPL(android_set_unconfigured);
++
++struct device *android_create_function_device(char *name, void *drvdata,
++	       const struct attribute_group **groups)
++{
++	struct android_uevent_opts *opts;
++	struct device *dev;
++	unsigned long flags;
++	int id;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	opts = android_opts;
++	if (IS_ERR_OR_NULL(opts) || IS_ERR_OR_NULL(opts->dev)) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return ERR_PTR(-ENODEV);
++	}
++
++	id = ida_alloc(&opts->function_ida, GFP_ATOMIC);
++	if (id < 0) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return ERR_PTR(id);
++	}
++	// device_create_with_groups can sleep, so we must unlock first
++	spin_unlock_irqrestore(&opts_lock, flags);
++	dev = device_create_with_groups(&android_usb_class, opts->dev,
++	       MKDEV(0, id), drvdata, groups, name);
++	return dev;
++}
++EXPORT_SYMBOL_GPL(android_create_function_device);
++
++void android_remove_function_device(struct device *dev)
++{
++	struct android_uevent_opts *opts;
++	unsigned long flags;
++
++	device_destroy(&android_usb_class, dev->devt);
++
++	spin_lock_irqsave(&opts_lock, flags);
++	opts = android_opts;
++	if (IS_ERR_OR_NULL(opts)) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return;
++	}
++
++	ida_free(&opts->function_ida, MINOR(dev->devt));
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++EXPORT_SYMBOL_GPL(android_remove_function_device);
+diff --git a/drivers/usb/gadget/android_configfs_uevent.h b/drivers/usb/gadget/android_configfs_uevent.h
+new file mode 100644
+index 000000000..6a56efd74
+--- /dev/null
++++ b/drivers/usb/gadget/android_configfs_uevent.h
+@@ -0,0 +1,150 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright 2024 Google LLC
++ */
++#ifndef __ANDROID_CONFIGFS_UEVENT_H
++#define __ANDROID_CONFIGFS_UEVENT_H
++
++#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
++#include <linux/usb/android_configfs_uevent.h>
++
++/**
++ * android_class_create - essentially the __init() function for the
++ * configfs_uevent library, since it is not a standalone driver.
++ *
++ * Creates the android_usb class of device
++ *
++ * Returns: the result of class_register (0 for success, err otherwise)
++ */
++int android_class_create(void);
++
++/**
++ * android_class_destroy - essentially the __exit() function for the
++ * configfs_uevent library, since it is not a standalone driver.
++ *
++ * Removes the android_usb class of devices and performs any necessary
++ * cleanup.
++ */
++void android_class_destroy(void);
++
++/**
++ * android_device_create - Creates an android device instance and
++ * a state attribute file which can be read to determine the state of the
++ * usb gadget.
++ * @opts: contextual data for the configfs_uevent library.
++ *
++ * Note: the state file created by this function mimics the functionaltiy
++ * of the UDC driver and is likely redundant, but maintained for legacy
++ * support.
++ *
++ * The state can be one of "DISCONNECTED", "CONNECTED", or "CONFIGURED"
++ *
++ * Returns: 0 for success, or if an error is encountered during ida_allocation
++ * or device_creation, that error is returned.
++ */
++int android_device_create(struct android_uevent_opts *opts);
++
++/**
++ * android_device_destroy - Removes the android device instance and performs
++ * any necessary cleanup.
++ * @opts: contextual data for the configfs_uevent library.
++ */
++void android_device_destroy(struct android_uevent_opts *opts);
++
++/**
++ * android_set_connected - set the internal state of android_uevent_opts to
++ * connected and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when a usb_ctrlrequest
++ * is received by the gadget driver.
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_connected(struct android_uevent_opts *opts);
++
++/**
++ * android_set_disconnected - reset the internal state of android_uevent_opts to
++ * disconnected and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when the link is
++ * disconnected.
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_disconnected(struct android_uevent_opts *opts);
++
++/**
++ * android_set_configured - set the internal state of android_uevent_opts to
++ * configured and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when the configuration
++ * is applied to the gadget composite device
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_configured(struct android_uevent_opts *opts);
++
++/**
++ * android_set_unconfigured - reset the internal state of android_uevent_opts to
++ * unconfigured and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when the gadget
++ * configuration is torn down.
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_unconfigured(struct android_uevent_opts *opts);
++
++#else
++
++static inline int android_class_create(void)
++{
++	return 0;
++}
++
++static inline void android_class_destroy(void)
++{
++}
++
++static inline int android_device_create(struct android_uevent_opts *opts)
++{
++	return 0;
++}
++
++static inline void android_device_destroy(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_connected(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_disconnected(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_configured(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_unconfigured(struct android_uevent_opts *opts)
++{
++}
++#endif /* CONFIG_ANDROID_USB_CONFIGFS_UEVENT */
++#endif /* __ANDROID_CONFIGFS_UEVENT_H */
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index be66793e5..4a63b64f0 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -22,6 +22,7 @@
+ #include <linux/unaligned.h>
+ 
+ #include "u_os_desc.h"
++#include "android_configfs_uevent.h"
+ 
+ /**
+  * struct usb_os_string - represents OS String to be reported by a gadget
+@@ -941,6 +942,7 @@ static void reset_config(struct usb_composite_dev *cdev)
+ 		bitmap_zero(f->endpoints, 32);
+ 	}
+ 	cdev->config = NULL;
++	android_set_unconfigured(&cdev->android_opts);
+ 	cdev->delayed_status = 0;
+ }
+ 
+@@ -1795,6 +1797,8 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 	struct usb_function		*iter;
+ 	u8				endp;
+ 
++	android_set_connected(&cdev->android_opts);
++
+ 	if (w_length > USB_COMP_EP0_BUFSIZ) {
+ 		if (ctrl->bRequestType & USB_DIR_IN) {
+ 			/* Cast away the const, we are going to overwrite on purpose. */
+@@ -1930,6 +1934,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 		spin_lock(&cdev->lock);
+ 		value = set_config(cdev, ctrl, w_value);
+ 		spin_unlock(&cdev->lock);
++		android_set_configured(&cdev->android_opts);
+ 		break;
+ 	case USB_REQ_GET_CONFIGURATION:
+ 		if (ctrl->bRequestType != USB_DIR_IN)
+@@ -2329,6 +2334,8 @@ static void __composite_disconnect(struct usb_gadget *gadget)
+ 	struct usb_composite_dev	*cdev = get_gadget_data(gadget);
+ 	unsigned long			flags;
+ 
++	android_set_disconnected(&cdev->android_opts);
++
+ 	/* REVISIT:  should we have config and device level
+ 	 * disconnect callbacks?
+ 	 */
+diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
+index 51df6d1d1..40e9d08bb 100644
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -11,6 +11,7 @@
+ #include <linux/usb/webusb.h>
+ #include "configfs.h"
+ #include "u_os_desc.h"
++#include "android_configfs_uevent.h"
+ 
+ static int check_user_usb_string(const char *name,
+ 		struct usb_gadget_strings *stringtab_dev)
+@@ -286,7 +287,11 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
+ 
+ 	mutex_lock(&gi->lock);
+ 
+-	if (!strlen(name)) {
++	/*
++	 * ANDROID: Not exactly sure why we need this "none", but worried it
++	 * would break something if removed.
++	 */
++	if (!strlen(name) || strcmp(name, "none") == 0) {
+ 		ret = unregister_gadget(gi);
+ 		if (ret)
+ 			goto err;
+@@ -2046,10 +2051,16 @@ static struct config_group *gadgets_make(
+ 	if (!gi->composite.gadget_driver.function)
+ 		goto out_free_driver_name;
+ 
++	if (android_device_create(&gi->cdev.android_opts))
++		goto out_free_driver_name_and_function;
++
+ 	return &gi->group;
+ 
+ out_free_driver_name:
+ 	kfree(gi->composite.gadget_driver.driver.name);
++out_free_driver_name_and_function:
++	kfree(gi->composite.gadget_driver.driver.name);
++	kfree(gi->composite.gadget_driver.function);
+ err:
+ 	kfree(gi);
+ 	return ERR_PTR(-ENOMEM);
+@@ -2057,6 +2068,10 @@ static struct config_group *gadgets_make(
+ 
+ static void gadgets_drop(struct config_group *group, struct config_item *item)
+ {
++	struct gadget_info *gi;
++
++	gi = container_of(to_config_group(item), struct gadget_info, group);
++	android_device_destroy(&gi->cdev.android_opts);
+ 	config_item_put(item);
+ }
+ 
+@@ -2096,7 +2111,13 @@ static int __init gadget_cfs_init(void)
+ 
+ 	config_group_init(&gadget_subsys.su_group);
+ 
++	ret = android_class_create();
++	if (ret)
++		return ret;
++
+ 	ret = configfs_register_subsystem(&gadget_subsys);
++	if (ret)
++		android_class_destroy();
+ 	return ret;
+ }
+ module_init(gadget_cfs_init);
+@@ -2104,5 +2125,6 @@ module_init(gadget_cfs_init);
+ static void __exit gadget_cfs_exit(void)
+ {
+ 	configfs_unregister_subsystem(&gadget_subsys);
++	android_class_destroy();
+ }
+ module_exit(gadget_cfs_exit);
+diff --git a/include/linux/usb/android_configfs_uevent.h b/include/linux/usb/android_configfs_uevent.h
+new file mode 100644
+index 000000000..07b82dda4
+--- /dev/null
++++ b/include/linux/usb/android_configfs_uevent.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright 2024 Google LLC
++ */
++#ifndef _ANDROID_USB_CONFIGFS_UEVENT_H
++#define _ANDROID_USB_CONFIGFS_UEVENT_H
++
++#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
++#include <linux/device.h>
++#include <linux/workqueue.h>
++#include <linux/mutex.h>
++
++struct android_uevent_opts {
++	struct device *dev;
++	int device_id;
++	bool connected;
++	bool configured;
++	bool sw_connected;
++	struct work_struct work;
++	struct ida function_ida;
++};
++
++/**
++ * android_create_function_device - creates a device within the android_usb
++ * class with a new minor number.
++ * @name: the name for the device which is to be created
++ * @drvdata: the data to be added to the device for callbacks, can be NULL
++ * @groups: NULL-terminated list of attribute groups to be created, can be NULL
++ *
++ * This should be called by function drivers which wish to register a device
++ * within the android_usb class.
++ *
++ * Returns: a pointer to the newly created device upon success, or an ERR_PTR
++ * for the encountered error.
++ */
++struct device *android_create_function_device(char *name, void *drvdata,
++		const struct attribute_group **groups);
++
++/**
++ * android_remove_function_device - destroys a device which was created by
++ * calling android_create_function_device, and performs any necessary cleanup.
++ * @dev: the device to be destroyed
++ */
++void android_remove_function_device(struct device *dev);
++#else
++
++struct android_uevent_opts {};
++
++static inline struct device *android_create_function_device(char *name)
++{
++	return ERR_PTR(-ENODEV);
++}
++
++static inline void android_remove_function_device(struct device *dev)
++{
++}
++#endif /* CONFIG_ANDROID_USB_CONFIGFS_UEVENT */
++#endif /* _ANDROID_USB_CONFIGFS_UEVENT_H */
+diff --git a/include/linux/usb/composite.h b/include/linux/usb/composite.h
+index 5c703f8e8..84b5d2f0d 100644
+--- a/include/linux/usb/composite.h
++++ b/include/linux/usb/composite.h
+@@ -28,6 +28,7 @@
+ #include <linux/usb/webusb.h>
+ #include <linux/log2.h>
+ #include <linux/configfs.h>
++#include <linux/usb/android_configfs_uevent.h>
+ 
+ /*
+  * USB function drivers should return USB_GADGET_DELAYED_STATUS if they
+@@ -503,6 +504,8 @@ struct usb_composite_dev {
+ 	unsigned int			vbus_draw_ma;
+ 	int				apple_extra_ma;
+ 
++	struct android_uevent_opts	android_opts;
++
+ 	/* public: */
+ 	unsigned int			setup_pending:1;
+ 	unsigned int			os_desc_pending:1;
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 604c58199..715e17c3d 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1341,6 +1341,18 @@ config KMAP_LOCAL_NON_LINEAR_PTE_ARRAY
+ config MEMFD_CREATE
+ 	bool "Enable memfd_create() system call" if EXPERT
+ 
++config MEMFD_ASHMEM_SHIM
++	bool "Memfd ashmem ioctl compatibility support"
++	default y
++	depends on MEMFD_CREATE
++	help
++	  This provides compatibility support for ashmem ioctl commands against
++	  memfd file descriptors. This is useful for compatibility on Android
++	  for older applications that may use ashmem's ioctl commands on the
++	  now memfds passed to them.
++
++	  Unless you are running Android, say N.
++
+ config SECRETMEM
+ 	default y
+ 	bool "Enable memfd_secret() system call" if EXPERT
+diff --git a/mm/Makefile b/mm/Makefile
+index e7245cb88..1aef2124e 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -139,6 +139,7 @@ obj-$(CONFIG_PERCPU_STATS) += percpu-stats.o
+ obj-$(CONFIG_ZONE_DEVICE) += memremap.o
+ obj-$(CONFIG_HMM_MIRROR) += hmm.o
+ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
++obj-$(CONFIG_MEMFD_ASHMEM_SHIM) += memfd-ashmem-shim.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+diff --git a/mm/memfd-ashmem-shim-internal.h b/mm/memfd-ashmem-shim-internal.h
+new file mode 100644
+index 000000000..b499434a9
+--- /dev/null
++++ b/mm/memfd-ashmem-shim-internal.h
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Ashmem compatability for memfd
++ *
++ * Copyright (c) 2025, Google LLC.
++ * Author: Isaac J. Manjarres <isaacmanjarres@google.com>
++ */
++
++#ifndef _MM_MEMFD_ASHMEM_SHIM_INTERNAL_H
++#define _MM_MEMFD_ASHMEM_SHIM_INTERNAL_H
++
++#include <linux/compat.h>
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define ASHMEM_NAME_LEN		256
++
++/* Return values from ASHMEM_PIN: Was the mapping purged while unpinned? */
++#define ASHMEM_NOT_PURGED	0
++#define ASHMEM_WAS_PURGED	1
++
++/* Return values from ASHMEM_GET_PIN_STATUS: Is the mapping pinned? */
++#define ASHMEM_IS_UNPINNED	0
++#define ASHMEM_IS_PINNED	1
++
++struct ashmem_pin {
++	__u32 offset;	/* offset into region, in bytes, page-aligned */
++	__u32 len;	/* length forward from offset, in bytes, page-aligned */
++};
++
++#define __ASHMEMIOC		0x77
++
++#define ASHMEM_SET_NAME		_IOW(__ASHMEMIOC, 1, char[ASHMEM_NAME_LEN])
++#define ASHMEM_GET_NAME		_IOR(__ASHMEMIOC, 2, char[ASHMEM_NAME_LEN])
++#define ASHMEM_SET_SIZE		_IOW(__ASHMEMIOC, 3, size_t)
++#define ASHMEM_GET_SIZE		_IO(__ASHMEMIOC, 4)
++#define ASHMEM_SET_PROT_MASK	_IOW(__ASHMEMIOC, 5, unsigned long)
++#define ASHMEM_GET_PROT_MASK	_IO(__ASHMEMIOC, 6)
++#define ASHMEM_PIN		_IOW(__ASHMEMIOC, 7, struct ashmem_pin)
++#define ASHMEM_UNPIN		_IOW(__ASHMEMIOC, 8, struct ashmem_pin)
++#define ASHMEM_GET_PIN_STATUS	_IO(__ASHMEMIOC, 9)
++#define ASHMEM_PURGE_ALL_CACHES	_IO(__ASHMEMIOC, 10)
++#define ASHMEM_GET_FILE_ID		_IOR(__ASHMEMIOC, 11, unsigned long)
++
++/* support of 32bit userspace on 64bit platforms */
++#ifdef CONFIG_COMPAT
++#define COMPAT_ASHMEM_SET_SIZE		_IOW(__ASHMEMIOC, 3, compat_size_t)
++#define COMPAT_ASHMEM_SET_PROT_MASK	_IOW(__ASHMEMIOC, 5, unsigned int)
++#endif
++
++#endif /* _MM_MEMFD_ASHMEM_SHIM_INTERNAL_H */
+diff --git a/mm/memfd-ashmem-shim.c b/mm/memfd-ashmem-shim.c
+new file mode 100644
+index 000000000..258498cca
+--- /dev/null
++++ b/mm/memfd-ashmem-shim.c
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Ashmem compatability for memfd
++ *
++ * Copyright (c) 2025, Google LLC.
++ * Author: Isaac J. Manjarres <isaacmanjarres@google.com>
++ */
++
++#include <asm-generic/mman-common.h>
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/memfd.h>
++#include <linux/uaccess.h>
++
++#include "memfd-ashmem-shim.h"
++#include "memfd-ashmem-shim-internal.h"
++
++/* memfd file names all start with memfd: */
++#define MEMFD_PREFIX "memfd:"
++#define MEMFD_PREFIX_LEN (sizeof(MEMFD_PREFIX) - 1)
++
++static const char *get_memfd_name(struct file *file)
++{
++	/* This pointer is always valid, so no need to check if it's NULL. */
++	const char *file_name = file->f_path.dentry->d_name.name;
++
++	if (file_name != strstr(file_name, MEMFD_PREFIX))
++		return NULL;
++
++	return file_name;
++}
++
++static long get_name(struct file *file, void __user *name)
++{
++	const char *file_name = get_memfd_name(file);
++	size_t len;
++
++	if (!file_name)
++		return -EINVAL;
++
++	/* Strip MEMFD_PREFIX to retain compatibility with ashmem driver. */
++	file_name = &file_name[MEMFD_PREFIX_LEN];
++
++	/*
++	 * The expectation is that the user provided buffer is ASHMEM_NAME_LEN in size, which is
++	 * larger than the maximum size of a name for a memfd buffer, so the name should always fit
++	 * within the given buffer.
++	 *
++	 * However, we should ensure that the string will indeed fit in the user provided buffer.
++	 *
++	 * Add 1 to the copy size to account for the NUL terminator
++	 */
++	len = strlen(file_name) + 1;
++	if (len > ASHMEM_NAME_LEN)
++		return -EINVAL;
++
++	return copy_to_user(name, file_name, len) ? -EFAULT : 0;
++}
++
++static long get_prot_mask(struct file *file)
++{
++	long prot_mask = PROT_READ | PROT_EXEC;
++	long seals = memfd_fcntl(file, F_GET_SEALS, 0);
++
++	if (seals < 0)
++		return seals;
++
++	/* memfds are readable and executable by default. Only writability can be changed. */
++	if (!(seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
++		prot_mask |= PROT_WRITE;
++
++	return prot_mask;
++}
++
++static long set_prot_mask(struct file *file, unsigned long prot)
++{
++	long curr_prot = get_prot_mask(file);
++	long ret = 0;
++
++	if (curr_prot < 0)
++		return curr_prot;
++
++	/*
++	 * memfds are always readable and executable; there is no way to remove either mapping
++	 * permission, nor is there a known usecase that requires it.
++	 *
++	 * Attempting to remove either of these mapping permissions will return successfully, but
++	 * will be a nop, as the buffer will still be mappable with these permissions.
++	 */
++	prot |= PROT_READ | PROT_EXEC;
++
++	/* Only allow permissions to be removed. */
++	if ((curr_prot & prot) != prot)
++		return -EINVAL;
++
++	/*
++	 * Removing PROT_WRITE:
++	 *
++	 * We could prevent any other mappings from having write permissions by adding the
++	 * F_SEAL_WRITE mapping. However, that would conflict with known usecases where it is
++	 * desirable to maintain an existing writable mapping, but forbid future writable mappings.
++	 *
++	 * To support those usecases, we use F_SEAL_FUTURE_WRITE.
++	 */
++	if (!(prot & PROT_WRITE))
++		ret = memfd_fcntl(file, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
++
++	return ret;
++}
++
++/*
++ * memfd_ashmem_shim_ioctl - ioctl handler for ashmem commands
++ * @file: The shmem file.
++ * @cmd: The ioctl command.
++ * @arg: The argument for the ioctl command.
++ *
++ * The purpose of this handler is to allow old applications to continue working
++ * on newer kernels by allowing them to invoke ashmem ioctl commands on memfds.
++ *
++ * The ioctl handler attempts to retain as much compatibility with the ashmem
++ * driver as possible.
++ */
++long memfd_ashmem_shim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	long ret = -ENOTTY;
++	unsigned long inode_nr;
++
++	switch (cmd) {
++	/*
++	 * Older applications won't create memfds and try to use ASHMEM_SET_NAME/ASHMEM_SET_SIZE on
++	 * them intentionally.
++	 *
++	 * Instead, we can end up in this scenario if an old application receives a memfd that was
++	 * created by another process.
++	 *
++	 * However, the current process shouldn't expect to be able to reliably [re]name/size a
++	 * buffer that was shared with it, since the process that shared that buffer with it, or
++	 * any other process that references the buffer could have already mapped it.
++	 *
++	 * Additionally in the case of ASHMEM_SET_SIZE, when processes create memfds that are going
++	 * to be shared with other processes in Android, they also specify the size of the memory
++	 * region and seal the file against any size changes. Therefore, ASHMEM_SET_SIZE should not
++	 * be supported anyway.
++	 *
++	 * Therefore, it is reasonable to return -EINVAL here, as if the buffer was already mapped.
++	 */
++	case ASHMEM_SET_NAME:
++	case ASHMEM_SET_SIZE:
++		ret = -EINVAL;
++		break;
++	case ASHMEM_GET_NAME:
++		ret = get_name(file, (void __user *)arg);
++		break;
++	case ASHMEM_GET_SIZE:
++		ret = i_size_read(file_inode(file));
++		break;
++	case ASHMEM_SET_PROT_MASK:
++		ret = set_prot_mask(file, arg);
++		break;
++	case ASHMEM_GET_PROT_MASK:
++		ret = get_prot_mask(file);
++		break;
++	/*
++	 * Unpinning ashmem buffers was deprecated with the release of Android 10,
++	 * as it did not yield any remarkable benefits. Therefore, ignore pinning
++	 * related requests.
++	 *
++	 * This makes it so that memory is always "pinned" or never entirely freed
++	 * until all references to the ashmem buffer are dropped. The memory occupied
++	 * by the buffer is still subject to being reclaimed (swapped out) under memory
++	 * pressure, but that is not the same as being freed.
++	 *
++	 * This makes it so that:
++	 *
++	 * 1. Memory is always pinned and therefore never purged.
++	 * 2. Requests to unpin memory (make it a candidate for being freed) are ignored.
++	 */
++	case ASHMEM_PIN:
++		ret = ASHMEM_NOT_PURGED;
++		break;
++	case ASHMEM_UNPIN:
++		ret = 0;
++		break;
++	case ASHMEM_GET_PIN_STATUS:
++		ret = ASHMEM_IS_PINNED;
++		break;
++	case ASHMEM_PURGE_ALL_CACHES:
++		ret = capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
++		break;
++	case ASHMEM_GET_FILE_ID:
++		inode_nr = file_inode(file)->i_ino;
++		if (copy_to_user((void __user *)arg, &inode_nr, sizeof(inode_nr)))
++			ret = -EFAULT;
++		else
++			ret = 0;
++		break;
++	}
++
++	return ret;
++}
++
++#ifdef CONFIG_COMPAT
++long memfd_ashmem_shim_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	if (cmd == COMPAT_ASHMEM_SET_SIZE)
++		cmd = ASHMEM_SET_SIZE;
++	else if (cmd == COMPAT_ASHMEM_SET_PROT_MASK)
++		cmd = ASHMEM_SET_PROT_MASK;
++
++	return memfd_ashmem_shim_ioctl(file, cmd, arg);
++}
++#endif
+diff --git a/mm/memfd-ashmem-shim.h b/mm/memfd-ashmem-shim.h
+new file mode 100644
+index 000000000..026789b03
+--- /dev/null
++++ b/mm/memfd-ashmem-shim.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __MM_MEMFD_ASHMEM_SHIM_H
++#define __MM_MEMFD_ASHMEM_SHIM_H
++
++/*
++ * mm/memfd-ashmem-shim.h
++ *
++ * Ashmem compatability for memfd
++ *
++ * Copyright (c) 2025, Google LLC.
++ * Author: Isaac J. Manjarres <isaacmanjarres@google.com>
++ *
++ */
++
++#include <linux/fs.h>
++
++long memfd_ashmem_shim_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
++#ifdef CONFIG_COMPAT
++long memfd_ashmem_shim_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
++#endif
++#endif /* __MM_MEMFD_ASHMEM_SHIM_H */
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 897fa2b61..1926de66f 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -87,6 +87,10 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ 
+ #include "internal.h"
+ 
++#ifdef CONFIG_MEMFD_ASHMEM_SHIM
++#include "memfd-ashmem-shim.h"
++#endif
++
+ #define VM_ACCT(size)    (PAGE_ALIGN(size) >> PAGE_SHIFT)
+ 
+ /* Pretend that each entry is of this size in directory's i_size */
+@@ -5170,6 +5174,10 @@ static const struct address_space_operations shmem_aops = {
+ 	.error_remove_folio = shmem_error_remove_folio,
+ };
+ 
++#ifdef CONFIG_ASHMEM_RUST
++extern long ashmem_memfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
++#endif
++
+ static const struct file_operations shmem_file_operations = {
+ 	.mmap_prepare	= shmem_mmap_prepare,
+ 	.open		= shmem_file_open,
+@@ -5184,6 +5192,17 @@ static const struct file_operations shmem_file_operations = {
+ 	.fallocate	= shmem_fallocate,
+ 	.setlease	= generic_setlease,
+ #endif
++#ifdef CONFIG_MEMFD_ASHMEM_SHIM
++	.unlocked_ioctl	= memfd_ashmem_shim_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl	= memfd_ashmem_shim_compat_ioctl,
++#endif
++#elif defined CONFIG_ASHMEM_RUST
++	.unlocked_ioctl = ashmem_memfd_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = ashmem_memfd_ioctl,
++#endif
++#endif
+ };
+ 
+ static const struct inode_operations shmem_inode_operations = {

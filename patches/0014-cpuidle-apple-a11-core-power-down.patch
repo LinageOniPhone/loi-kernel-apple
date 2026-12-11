@@ -1,0 +1,333 @@
+From: martepato <1168358+martepato@users.noreply.github.com>
+Subject: [PATCH] cpuidle: apple: A11 core power-down via m1n1 resume table
+
+Ported from martepato/x-droid (kernel/android-patches/0026-cpuidle-apple-x-droid-core-power-down-on-the-A11-thr.patch).
+Rebased onto OrchardLinux's cpuidle-apple.c (which adds A12+ retention
+state support and module_exit cleanup).
+
+Adds the A11 (T8015) PWRDN idle state using m1n1's /chosen/x-droid,cpu-resume-table
+and AIC CPU_PM_EXIT fast-IPI replay / per-core PMC re-quieting. Stays
+safely dormant unless m1n1 publishes the resume table (x-droid.cpuidle=1),
+and removes apple,t8015 from the WFI-S2IDLE list so s2idle keeps the tick
+running for rtc-xdroid-wake.
+
+---
+ drivers/cpuidle/cpuidle-apple.c | 207 +++++++++++++++++++++++++++++++++++++++-
+ drivers/irqchip/irq-apple-aic.c |  40 ++++++++
+ 2 files changed, 246 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/cpuidle/cpuidle-apple.c b/drivers/cpuidle/cpuidle-apple.c
+index 5e2789e2a..6752b5f49 100644
+--- a/drivers/cpuidle/cpuidle-apple.c
++++ b/drivers/cpuidle/cpuidle-apple.c
+@@ -23,10 +23,16 @@
+ #include <linux/cpu_pm.h>
+ #include <linux/cpuidle.h>
+ #include <linux/init.h>
++#include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/smp.h>
+ 
+ #include <asm/barrier.h>
++#include <asm/cacheflush.h>
++#include <asm/cputype.h>
++#include <asm/proc-fns.h>
++#include <asm/suspend.h>
+ #include <asm/sysreg.h>
+ 
+ #define SYS_IMP_APL_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
+@@ -121,6 +127,196 @@ static struct cpuidle_driver apple_cpuidle_driver = {
+ 	.state_count = 2,
+ };
+ 
++/*
++ * x-droid: core power-down on the A11 (T8015), docs/POWER.md in x-droid.
++ *
++ * The A7-A11 cores keep no state across a deep WFI: a core that powers
++ * down restarts at its IORVBAR, which is m1n1's reset vector. With the
++ * payload variable x-droid.cpuidle=1, m1n1 publishes a table of the
++ * secondary cores (/chosen/x-droid,cpu-resume-table) and, on reset, sends
++ * a core whose slot holds an entry back here after the per-core setup it
++ * does at boot (m1n1 patch 0003). Without that property the A11 gets no
++ * driver at all (so s2idle keeps the tick running for rtc-xdroid-wake).
++ *
++ * The state is XNU's idle on this SoC (osfmk/arm64/cpu.c cpu_idle(): a
++ * plain dsb; wfi with CYC_OVRD's power-down field as the core came out of
++ * reset; XNU writes force-up, 2, only for its wfi=2 debug mode). m1n1
++ * keeps the field at 2 for the WFI state; here it is set back to the
++ * reset value, which m1n1 noted per core, around the WFI. Whether the
++ * hardware then gates the core is its choice; if it does not, the WFI
++ * returns and the finisher reports so. CPU0, which iBoot set up and m1n1
++ * did not restart, has no slot and never powers down.
++ *
++ * The core's timer state is lost with it (XNU re-arms its decrementer on
++ * resume), so the state stops the timer and the kernel's hrtimer
++ * broadcast (on a core that stays up) wakes it.
++ *
++ * The state is on from boot on every core, CPU0's included: a lone core in
++ * a timer-stopping state always hosts the hrtimer broadcast itself and
++ * falls back to WFI, so CPU0 (plain WFI in this state) takes the broadcast
++ * for the others. Per core through
++ * /sys/devices/system/cpu/cpuN/cpuidle/state1/disable;
++ * cpuidle_apple.pwrdn_once=1 powers each enabled core down once, reports it
++ * in the log and disables the state again: the first test of the resume
++ * path.
++ */
++struct t8015_resume_slot {
++	u64 mpidr;	/* MPIDR & 0xffffff | T8015_SLOT_VALID */
++	u64 entry;	/* cpu_resume's physical address while powering down */
++	u64 reset_ovrd;	/* CYC_OVRD out of reset (m1n1) */
++	u64 resumes;	/* resumes through m1n1 */
++	u64 pad[12];	/* a 128-byte line each: only our own is cleaned or invalidated */
++};
++static_assert(sizeof(struct t8015_resume_slot) == 128);
++#define T8015_SLOT_VALID	BIT_ULL(63)
++
++static struct t8015_resume_slot *t8015_table;
++static DEFINE_PER_CPU(struct t8015_resume_slot *, t8015_slot);
++
++static bool pwrdn_once;
++module_param(pwrdn_once, bool, 0644);
++MODULE_PARM_DESC(pwrdn_once, "A11: power each core down once when its state1 is enabled, then disable it again, and log the result");
++
++static int t8015_pwrdn_finisher(unsigned long arg)
++{
++	struct t8015_resume_slot *slot = __this_cpu_read(t8015_slot);
++	u64 ovrd = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
++
++	/*
++	 * m1n1 writes the slot with its MMU off (entry cleared, resumes
++	 * counted): drop a stale copy before writing it back. The line is
++	 * ours alone and clean (every write below is cleaned).
++	 */
++	dcache_inval_poc((unsigned long)slot, (unsigned long)(slot + 1));
++	WRITE_ONCE(slot->entry, __pa_symbol(cpu_resume));
++	dcache_clean_poc((unsigned long)slot, (unsigned long)(slot + 1));
++
++	write_sysreg_s((ovrd & ~CYC_OVRD_WFI_MODE) |
++		       (slot->reset_ovrd & CYC_OVRD_WFI_MODE), SYS_IMP_APL_CYC_OVRD);
++	isb();
++	dsb(sy);
++	wfi();
++
++	/* the core stayed up: back to m1n1's force-up, no resume pending */
++	write_sysreg_s(ovrd, SYS_IMP_APL_CYC_OVRD);
++	isb();
++	WRITE_ONCE(slot->entry, 0);
++	dcache_clean_poc((unsigned long)slot, (unsigned long)(slot + 1));
++	return 1;
++}
++
++static __cpuidle int t8015_enter_pwrdn(struct cpuidle_device *dev,
++				       struct cpuidle_driver *drv, int index)
++{
++	struct t8015_resume_slot *slot = __this_cpu_read(t8015_slot);
++	u64 resumes = 0, cntv = 0;
++	int ret;
++
++	if (!slot) {	/* CPU0 */
++		ct_cpuidle_enter();
++		cpu_do_idle();
++		ct_cpuidle_exit();
++		return 0;
++	}
++	if (pwrdn_once) {
++		dcache_inval_poc((unsigned long)slot, (unsigned long)(slot + 1));
++		resumes = READ_ONCE(slot->resumes);
++		cntv = read_sysreg(cntv_ctl_el0);
++	}
++
++	ret = cpu_pm_enter();
++	if (!ret) {
++		/* cpu_suspend() does ct_cpuidle_enter/exit (CPUIDLE_FLAG_RCU_IDLE) */
++		ret = cpu_suspend(index, t8015_pwrdn_finisher);
++		cpu_pm_exit();
++	}
++
++	if (pwrdn_once) {
++		u64 now;
++
++		dcache_inval_poc((unsigned long)slot, (unsigned long)(slot + 1));
++		now = READ_ONCE(slot->resumes);
++		/* no more power-downs on this core until state1 is enabled again */
++		dev->states_usage[index].disable |= CPUIDLE_STATE_DISABLED_BY_USER;
++		pr_info("cpuidle-apple: CPU%d: %s (m1n1 resumes %llu -> %llu), CNTV_CTL %#llx -> %#llx, CYC_OVRD %#llx\n",
++			dev->cpu, ret ? "stayed up in WFI" : "powered down and resumed through m1n1",
++			resumes, now, cntv, read_sysreg(cntv_ctl_el0),
++			read_sysreg_s(SYS_IMP_APL_CYC_OVRD));
++	}
++	return ret ? 0 : index;
++}
++
++static struct cpuidle_driver t8015_cpuidle_driver = {
++	.name = "apple_t8015_cpuidle",
++	.owner = THIS_MODULE,
++	.states = {
++		{
++			.enter = apple_cpuidle_wfi,
++			.exit_latency = 1,
++			.target_residency = 1,
++			.name = "WFI",
++			.desc = "WFI",
++		},
++		{
++			.enter = t8015_enter_pwrdn,
++			/*
++			 * Measured on the phone (docs/POWER.md): 75-83 us from the
++			 * wake-up IPI to the idle exit through m1n1 and cpu_resume,
++			 * against 8 us from WFI; the power-down saves energy from
++			 * idle stretches of about 0.2-0.3 ms on, with periodic
++			 * wake-ups on five cores.
++			 */
++			.exit_latency = 90,
++			.target_residency = 500,
++			.flags = CPUIDLE_FLAG_TIMER_STOP | CPUIDLE_FLAG_RCU_IDLE,
++			.name = "PWRDN",
++			.desc = "power-down via m1n1 reset",
++		},
++	},
++	.state_count = 2,
++};
++
++static int __init t8015_cpuidle_init(void)
++{
++	struct device_node *chosen = of_find_node_by_path("/chosen");
++	u32 entries = 0;
++	u64 table;
++	int cpu, i, found = 0;
++
++	if (!chosen)
++		return -ENODEV;
++	if (of_property_read_u64(chosen, "x-droid,cpu-resume-table", &table) ||
++	    of_property_read_u32(chosen, "x-droid,cpu-resume-entries", &entries) || !entries) {
++		of_node_put(chosen);
++		return -ENODEV;	/* m1n1 without x-droid.cpuidle=1: as before */
++	}
++	of_node_put(chosen);
++
++	/* in m1n1's image, which it reserves (memreserve): mapped cached */
++	t8015_table = memremap(table, entries * sizeof(*t8015_table), MEMREMAP_WB);
++	if (!t8015_table)
++		return -ENOMEM;
++	dcache_inval_poc((unsigned long)t8015_table, (unsigned long)(t8015_table + entries));
++
++	for_each_possible_cpu(cpu) {
++		u64 mpidr = (cpu_logical_map(cpu) & 0xffffff) | T8015_SLOT_VALID;
++
++		for (i = 0; i < entries; i++)
++			if (t8015_table[i].mpidr == mpidr) {
++				per_cpu(t8015_slot, cpu) = &t8015_table[i];
++				found++;
++				pr_info("cpuidle-apple: CPU%d: resume slot %d, CYC_OVRD out of reset %#llx\n",
++					cpu, i, t8015_table[i].reset_ovrd);
++			}
++	}
++	if (!found) {
++		memunmap(t8015_table);
++		t8015_table = NULL;
++		return -ENODEV;
++	}
++	return cpuidle_register(&t8015_cpuidle_driver, NULL);
++}
++
+ static const char *const apple_cpuidle_socs[] = {
+ 	"apple,s5l8960x",
+ 	"apple,t7000",
+@@ -130,7 +326,6 @@ static const char *const apple_cpuidle_socs[] = {
+ 	"apple,s8001",
+ 	"apple,t8010",
+ 	"apple,t8011",
+-	"apple,t8015",
+ 	"apple,t8020",
+ 	"apple,t8030",
+ 	NULL
+@@ -140,6 +335,10 @@ static int __init apple_cpuidle_init(void)
+ {
+ 	struct cpuidle_state *s = &apple_cpuidle_driver.states[1];
+ 
++	/* x-droid: the A11 only with m1n1's resume table (above) */
++	if (of_machine_is_compatible("apple,t8015"))
++		return t8015_cpuidle_init();
++
+ 	if (!of_machine_compatible_match(apple_cpuidle_socs))
+ 		return -ENODEV;
+ 
+@@ -165,6 +364,12 @@ module_init(apple_cpuidle_init);
+ 
+ static void __exit apple_cpuidle_exit(void)
+ {
++	if (t8015_table) {
++		cpuidle_unregister(&t8015_cpuidle_driver);
++		memunmap(t8015_table);
++		t8015_table = NULL;
++		return;
++	}
+ 	cpuidle_unregister(&apple_cpuidle_driver);
+ }
+ module_exit(apple_cpuidle_exit);
+diff --git a/drivers/irqchip/irq-apple-aic.c b/drivers/irqchip/irq-apple-aic.c
+index f2603e92e..63029b913 100644
+--- a/drivers/irqchip/irq-apple-aic.c
++++ b/drivers/irqchip/irq-apple-aic.c
+@@ -48,6 +48,7 @@
+ #include <linux/bits.h>
+ #include <linux/bitfield.h>
+ #include <linux/cpuhotplug.h>
++#include <linux/cpu_pm.h>
+ #include <linux/io.h>
+ #include <linux/irqchip.h>
+ #include <linux/irqchip/arm-vgic-info.h>
+@@ -930,6 +931,42 @@ static int aic_init_cpu(unsigned int cpu)
+ 	return 0;
+ }
+ 
++/*
++ * x-droid: an A7-A11 core that powered down in idle (cpuidle-apple's
++ * T8015 state) comes back from reset with its own registers at their reset
++ * values. The per-core PMC sources aic_init_cpu() quiets are quieted
++ * again; the timers' and the software mask state are left alone, since the
++ * timer is reprogrammed on its way out of idle and its FIQ stays wanted.
++ * AIC's own per-core registers live in the AIC, which stays up.
++ *
++ * The fast IPI that woke the core is not acked here: when the core stayed
++ * up it is still pending and is handled once FIQs are unmasked. When the
++ * core powered down, the reset cleared IPI_SR, but the IPIs' payload lives
++ * in ipi_mux's per-CPU bits: the core sends itself one fast IPI, whose
++ * handler runs ipi_mux_process() and finds whatever was sent while it was
++ * down (or nothing). Acking here lost function-call IPIs, and a CPU
++ * waiting on one spun forever.
++ */
++static int aic_cpu_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	if (action != CPU_PM_EXIT)
++		return NOTIFY_OK;
++
++	sysreg_clear_set_s(SYS_IMP_APL_PMCR0_EL1, PMCR0_IMODE | PMCR0_IACT,
++			   FIELD_PREP(PMCR0_IMODE, PMCR0_IMODE_OFF));
++	if (static_branch_likely(&use_fast_ipi))
++		sysreg_clear_set_s(SYS_IMP_APL_UPMCR0_EL1, UPMCR0_IMODE,
++				   FIELD_PREP(UPMCR0_IMODE, UPMCR0_IMODE_OFF));
++	isb();
++	if (static_branch_likely(&use_fast_ipi))
++		aic_ipi_send_fast(smp_processor_id());
++	return NOTIFY_OK;
++}
++
++static struct notifier_block aic_cpu_pm_nb = {
++	.notifier_call = aic_cpu_pm_notify,
++};
++
+ static struct gic_kvm_info vgic_info __initdata = {
+ 	.type			= GIC_V3,
+ 	.no_maint_irq_mask	= true,
+@@ -1122,6 +1159,9 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
+ 	cpuhp_setup_state(CPUHP_AP_IRQ_APPLE_AIC_STARTING,
+ 			  "irqchip/apple-aic/ipi:starting",
+ 			  aic_init_cpu, NULL);
++	/* x-droid: only cores that lose their state in idle need it (A7-A11) */
++	if (of_machine_is_compatible("apple,t8015"))
++		cpu_pm_register_notifier(&aic_cpu_pm_nb);
+ 
+ 	if (is_kernel_in_hyp_mode()) {
+ 		struct irq_fwspec mi = {

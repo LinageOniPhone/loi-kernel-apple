@@ -1,0 +1,215 @@
+From: martepato <1168358+martepato@users.noreply.github.com>
+Subject: [PATCH] Input: apple_hidspi_ts: upload firmware from a work item
+
+Ported from martepato/x-droid (kernel/android-patches/0006-Input-apple_hidspi_ts-Upload-the-firmware-from-a-work-item.patch).
+Rebased onto Orchard upstream apple_hidspi_ts (patch 0004) and SPI mode-0
+bridge support (patch 0007).
+
+Moves request_firmware(), firmware upload, IRQ/polled startup, surface
+descriptor query, and input_register_device() onto system_long_wq so
+Android first-stage init never deadlocks waiting for its own sysfs
+firmware fallback loop for 60 s. Cancels boot work cleanly on remove and
+suspend, and preserves all mode-0 bridge logic.
+
+---
+ drivers/input/touchscreen/apple_hidspi_ts.c | 122 ++++++++++++++++++++--------
+ 1 file changed, 88 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/input/touchscreen/apple_hidspi_ts.c b/drivers/input/touchscreen/apple_hidspi_ts.c
+index c6f28cb6f..76da930dc 100644
+--- a/drivers/input/touchscreen/apple_hidspi_ts.c
++++ b/drivers/input/touchscreen/apple_hidspi_ts.c
+@@ -31,6 +31,12 @@
+  * the file is <firmware-name>-<personality>.bin. If it isn't there, the
+  * touchscreen stays off and the log names the variant.
+  *
++ * Probe only sets things up; the firmware upload runs from a work item. The
++ * firmware usually comes through the sysfs fallback, served by the same
++ * userspace process that is loading this module (Android's first-stage init),
++ * so waiting for it inside probe would block that process on itself until
++ * the 60 s fallback timeout.
++ *
+  * Firmware file ("D221OPS2" + ops, little endian):
+  *   'T' u32 len, label       'S' u16 ack (0: none, 0xffff: any reply),
+  *                                u32 len, HBPP packet
+@@ -237,6 +243,7 @@ struct apple_hidspi_ts {
+ 	DECLARE_BITMAP(prev, 256);	/* finger ids of the last report */
+ 	unsigned int bootloader_seen;
+ 	struct work_struct recover;
++	struct work_struct boot;
+ 	struct work_struct resume_work;
+ 	bool irq_on;		/* interrupt variants: enabled */
+ 	bool recovery_irq_disabled;
+@@ -1478,6 +1485,64 @@ static void ahts_recover_work(struct work_struct *work)
+ 		ahts_request_surface(ts);
+ }
+ 
++static void ahts_stop_reports(void *data);
++
++static void ahts_boot_work(struct work_struct *work)
++{
++	struct apple_hidspi_ts *ts = container_of(work, struct apple_hidspi_ts, boot);
++	struct device *dev = &ts->spi->dev;
++	int ret;
++
++	reinit_completion(&ts->booted);
++	reinit_completion(&ts->surface);
++	if (ahts_boot(ts)) {
++		ahts_power_off(ts);
++		return;		/* the IRQ stays disabled */
++	}
++
++	if (ts->polled) {
++		ts->thread = kthread_run(ahts_poll_thread, ts, "apple-hidspi-ts");
++		if (IS_ERR(ts->thread)) {
++			dev_err(dev, "cannot start touch polling: %ld\n", PTR_ERR(ts->thread));
++			ts->thread = NULL;
++			ahts_power_off(ts);
++			return;
++		}
++	} else {
++		enable_irq(ts->spi->irq);
++		ts->irq_on = true;
++	}
++
++	if (!wait_for_completion_timeout(&ts->booted,
++					 msecs_to_jiffies(ts->hbpp_mode0 ? 200 : 1000))) {
++		bool ok;
++
++		if (ts->hbpp_mode0 && !ahts_read(ts, &ok) && ok)
++			ahts_handle(ts);
++		if (!completion_done(&ts->booted))
++			dev_warn(dev, "no boot message from the firmware\n");
++	}
++	if (ahts_request_surface(ts) ||
++	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
++		if (ts->max_x <= ts->min_x) {
++			dev_err(dev, "no surface descriptor: touchscreen left off\n");
++			ahts_stop_reports(ts);
++			ahts_power_off(ts);
++			return;
++		}
++		dev_warn(dev, "no surface descriptor; using defaults\n");
++	}
++
++	ret = input_register_device(ts->input);
++	if (ret) {
++		dev_err(dev, "could not register the input device: %d\n", ret);
++		ahts_stop_reports(ts);
++		ahts_power_off(ts);
++		return;
++	}
++	ts->input_ready = true;
++}
++
+ static void ahts_stop_reports(void *data)
+ {
+ 	struct apple_hidspi_ts *ts = data;
+@@ -1534,6 +1599,7 @@ static int ahts_probe(struct spi_device *spi)
+ 	init_completion(&ts->surface);
+ 	init_completion(&ts->wake_reply);
+ 	INIT_WORK(&ts->recover, ahts_recover_work);
++	INIT_WORK(&ts->boot, ahts_boot_work);
+ 	INIT_WORK(&ts->resume_work, ahts_resume_work);
+ 	mutex_init(&ts->lock);
+ 	ts->tx = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
+@@ -1597,26 +1663,17 @@ static int ahts_probe(struct spi_device *spi)
+ 		return ret;
+ 
+ 	ret = devm_add_action_or_reset(dev, ahts_power_off_action, ts);
+-	if (ret)
+-		return ret;
+-	ret = ahts_boot(ts);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ts->polled = v->polled || spi->irq <= 0;
+-	if (ts->polled) {
+-		ts->thread = kthread_run(ahts_poll_thread, ts, "apple-hidspi-ts");
+-		if (IS_ERR(ts->thread)) {
+-			ret = PTR_ERR(ts->thread);
+-			ts->thread = NULL;
+-			return ret;
+-		}
+-	} else {
++	if (!ts->polled) {
++		/* Enabled by ahts_boot_work() once the firmware runs. */
+ 		ret = devm_request_threaded_irq(dev, spi->irq, NULL, ahts_irq,
+-						IRQF_ONESHOT, "apple-hidspi-ts", ts);
++						IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						"apple-hidspi-ts", ts);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "no IRQ\n");
+-		ts->irq_on = true;
+ 	}
+ 	ret = devm_add_action_or_reset(dev, ahts_stop_reports, ts);
+ 	if (ret)
+@@ -1630,28 +1687,20 @@ static int ahts_probe(struct spi_device *spi)
+ 		input_set_capability(input, EV_KEY, KEY_WAKEUP);
+ 	}
+ 
+-	if (!wait_for_completion_timeout(&ts->booted,
+-					 msecs_to_jiffies(ts->hbpp_mode0 ? 200 : 1000))) {
+-		bool ok;
++	/*
++	 * Can wait up to the 60 s firmware fallback timeout, hence the
++	 * long-running queue.
++	 */
++	queue_work(system_long_wq, &ts->boot);
++	return 0;
++}
+ 
+-		if (ts->hbpp_mode0 && !ahts_read(ts, &ok) && ok)
+-			ahts_handle(ts);
+-		if (!completion_done(&ts->booted))
+-			dev_warn(dev, "no boot message from the firmware\n");
+-	}
+-	if (ahts_request_surface(ts) ||
+-	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
+-		if (ts->max_x <= ts->min_x)
+-			return dev_err_probe(dev, -ENODEV,
+-					     "no surface descriptor: touchscreen left off\n");
+-		dev_warn(dev, "no surface descriptor; using defaults\n");
+-	}
++/* Runs before any devm resource is released. */
++static void ahts_remove(struct spi_device *spi)
++{
++	struct apple_hidspi_ts *ts = spi_get_drvdata(spi);
+ 
+-	ret = input_register_device(input);
+-	if (ret)
+-		return ret;
+-	ts->input_ready = true;
+-	return 0;
++	cancel_work_sync(&ts->boot);
+ }
+ 
+ static int ahts_suspend_common(struct device *dev, bool retain)
+@@ -1661,6 +1710,7 @@ static int ahts_suspend_common(struct device *dev, bool retain)
+ 	int ret;
+ 
+ 	/* No report traffic once the SPI controller suspends. */
++	cancel_work_sync(&ts->boot);
+ 	ahts_stop_reports(ts);
+ 	ts->wake_pending = false;
+ 	if (ts->fingers)
+@@ -1796,7 +1846,10 @@ static int ahts_resume(struct device *dev)
+ 		ts->irq_mode = AHTS_IRQ_REPORT;
+ 	}
+ 
+-	queue_work(system_dfl_wq, &ts->resume_work);
++	if (!ts->input_ready)
++		queue_work(system_long_wq, &ts->boot);
++	else
++		queue_work(system_dfl_wq, &ts->resume_work);
+ 	return 0;
+ }
+ 
+@@ -1983,6 +2036,7 @@ static struct spi_driver ahts_driver = {
+ 	},
+ 	.id_table = ahts_spi_id,
+ 	.probe = ahts_probe,
++	.remove = ahts_remove,
+ };
+ module_spi_driver(ahts_driver);
+ 

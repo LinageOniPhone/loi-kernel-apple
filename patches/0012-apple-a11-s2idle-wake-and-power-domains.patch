@@ -1,0 +1,396 @@
+From: martepato <1168358+martepato@users.noreply.github.com>
+Subject: [PATCH] arm64/rtc: apple-a11: s2idle always-on power domains and hrtimer wake alarm
+
+Ported from martepato/x-droid:
+- kernel/android-patches/0019-arm64-dts-apple-t8015-x-droid-keep-the-domains-witho.patch
+- kernel/android-patches/0025-rtc-x-droid-an-hrtimer-wake-alarm-for-the-Apple-A11.patch
+
+Note: x-droid 0018 (macsmc-input report waking power button press) is
+already present in our OrchardLinux base (macsmc-input.c unconditionally
+reports KEY_POWER on wake), so no change to macsmc-input.c is needed.
+
+Marks A11 power domains without suspend/resume restore support
+(SMC, PMP, AOP, display pipe, UART0/1, i2c3, USB) apple,always-on in
+t8015-pmgr.dtsi so s2idle keeps them powered, and adds the rtc-xdroid-wake
+hrtimer RTC alarm module so Android alarmtimer wakes s2idle on time.
+
+---
+ arch/arm64/boot/dts/apple/t8015-pmgr.dtsi |  19 ++++
+ drivers/rtc/Kconfig                       |  11 ++
+ drivers/rtc/Makefile                      |   1 +
+ drivers/rtc/rtc-xdroid-wake.c             | 177 ++++++++++++++++++++++++++++++
+ 4 files changed, 208 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi b/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
+index ebff42081..d727163cb 100644
+--- a/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
+@@ -236,6 +236,7 @@ ps_i2c3: power-controller@801c0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "i2c3";
++		apple,always-on; /* x-droid: kept on over s2idle, no suspend support */
+ 		power-domains = <&ps_sio_p>;
+ 	};
+ 
+@@ -281,6 +282,7 @@ ps_uart0: power-controller@801e8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "uart0";
++		apple,always-on; /* x-droid: kept on over s2idle, serial console */
+ 		power-domains = <&ps_sio_p>;
+ 	};
+ 
+@@ -290,6 +292,7 @@ ps_uart1: power-controller@801f0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "uart1";
++		apple,always-on; /* x-droid: kept on over s2idle, Bluetooth */
+ 		power-domains = <&ps_sio_p>;
+ 	};
+ 
+@@ -360,6 +363,7 @@ ps_usb: power-controller@80270 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "usb";
++		apple,always-on; /* x-droid: kept on over s2idle, USB device (adb) */
+ 	};
+ 
+ 	ps_usbctlreg: power-controller@80278 {
+@@ -368,6 +372,7 @@ ps_usbctlreg: power-controller@80278 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "usbctlreg";
++		apple,always-on; /* x-droid: kept on over s2idle, USB device (adb) */
+ 		power-domains = <&ps_usb>;
+ 	};
+ 
+@@ -395,6 +400,7 @@ ps_rtmux: power-controller@802b0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "rtmux";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 	};
+ 
+ 	ps_media: power-controller@802f0 {
+@@ -420,6 +426,7 @@ ps_disp0_fe: power-controller@802b8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_fe";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe: its state cannot be rebuilt (iBoot set it up) */
+ 		power-domains = <&ps_rtmux>;
+ 	};
+ 
+@@ -429,6 +436,7 @@ ps_disp0_be: power-controller@802c0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_be";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 		power-domains = <&ps_disp0_fe>;
+ 	};
+ 
+@@ -565,6 +573,7 @@ ps_usb2dev: power-controller@80298 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "usb2dev";
++		apple,always-on; /* x-droid: kept on over s2idle, USB device (adb) */
+ 		power-domains = <&ps_usbctlreg>;
+ 	};
+ 
+@@ -592,6 +601,7 @@ ps_mipi_dsi: power-controller@802d8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "mipi_dsi";
++		apple,always-on; /* x-droid: kept on over s2idle, display panel link and backlight */
+ 		power-domains = <&ps_rtmux>;
+ 	};
+ 
+@@ -654,6 +664,7 @@ ps_pmp: power-controller@80308 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "pmp";
++		apple,always-on; /* x-droid: kept on over s2idle, the PMP coprocessor: no suspend support */
+ 	};
+ 
+ 	ps_pms_sram: power-controller@80310 {
+@@ -662,6 +673,7 @@ ps_pms_sram: power-controller@80310 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "pms_sram";
++		apple,always-on; /* x-droid: kept on over s2idle, the PMP */
+ 	};
+ 
+ 	ps_pcie: power-controller@80318 {
+@@ -761,6 +773,7 @@ ps_disp0_ppp: power-controller@80840 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_ppp";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 	};
+ 
+ 	ps_disp0_hilo: power-controller@80848 {
+@@ -769,6 +782,7 @@ ps_disp0_hilo: power-controller@80848 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_hilo";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 	};
+ 
+ 	ps_isp_rsts0: power-controller@84000 {
+@@ -900,6 +914,7 @@ ps_aop_cpu: power-controller@80020 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "aop_cpu";
++		apple,always-on; /* x-droid: kept on over s2idle, the AOP */
+ 	};
+ 
+ 	ps_aop_filter: power-controller@80000 {
+@@ -908,6 +923,7 @@ ps_aop_filter: power-controller@80000 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "aop_filter";
++		apple,always-on; /* x-droid: kept on over s2idle, the AOP */
+ 	};
+ 
+ 	ps_spmi: power-controller@80058 {
+@@ -925,6 +941,7 @@ ps_smc_i2cm1: power-controller@800a8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "smc_i2cm1";
++		apple,always-on; /* x-droid: kept on over s2idle, the SMC */
+ 	};
+ 
+ 	ps_smc_fabric: power-controller@80030 {
+@@ -933,6 +950,7 @@ ps_smc_fabric: power-controller@80030 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "smc_fabric";
++		apple,always-on; /* x-droid: kept on over s2idle, the SMC */
+ 	};
+ 
+ 	ps_smc_cpu: power-controller@80140 {
+@@ -941,6 +959,7 @@ ps_smc_cpu: power-controller@80140 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "smc_cpu";
++		apple,always-on; /* x-droid: kept on over s2idle, the SMC: power button, battery, sensors; no suspend support */
+ 		power-domains = <&ps_smc_fabric &ps_smc_i2cm1>;
+ 	};
+ };
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 4018dc6dd..abfdaf199 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -2106,6 +2106,17 @@ config RTC_DRV_WILCO_EC
+ 	  This can also be built as a module. If so, the module will
+ 	  be named "rtc_wilco_ec".
+ 
++config RTC_DRV_XDROID_WAKE
++	tristate "x-droid: an hrtimer wake alarm for the Apple A11"
++	depends on ARCH_APPLE || COMPILE_TEST
++	help
++	  An RTC whose alarm is an hrtimer that reports a wakeup event, so
++	  that Android's alarms wake the Apple A11 from suspend-to-idle while
++	  its PMU's RTC alarm has no driver. It relies on timers running in
++	  s2idle (no cpuidle driver with an s2idle state).
++
++	  If built as a module, it will be called rtc-xdroid-wake.
++
+ config RTC_DRV_MACSMC
+ 	tristate "Apple Mac System Management Controller RTC"
+ 	depends on MFD_MACSMC
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index a93aa4811..917ef4954 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -96,6 +96,7 @@ obj-$(CONFIG_RTC_DRV_M48T59)	+= rtc-m48t59.o
+ obj-$(CONFIG_RTC_DRV_M48T86)	+= rtc-m48t86.o
+ obj-$(CONFIG_RTC_DRV_MA35D1)	+= rtc-ma35d1.o
+ obj-$(CONFIG_RTC_DRV_MACSMC)	+= rtc-macsmc.o
++obj-$(CONFIG_RTC_DRV_XDROID_WAKE)	+= rtc-xdroid-wake.o
+ obj-$(CONFIG_RTC_DRV_MAX31335)	+= rtc-max31335.o
+ obj-$(CONFIG_RTC_DRV_MAX6900)	+= rtc-max6900.o
+ obj-$(CONFIG_RTC_DRV_MAX6902)	+= rtc-max6902.o
+diff --git a/drivers/rtc/rtc-xdroid-wake.c b/drivers/rtc/rtc-xdroid-wake.c
+new file mode 100644
+index 000000000..4159ce7a6
+--- /dev/null
++++ b/drivers/rtc/rtc-xdroid-wake.c
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * x-droid: a wake alarm for the A11 while it has no hardware one.
++ *
++ * Android's alarms are CLOCK_*_ALARM timers; to wake a suspended system
++ * the kernel's alarmtimer programs the alarm of an RTC that can wake it.
++ * The A11's RTC (rtc-apple-pmic, the PMU's counter over SPMI) has no
++ * alarm in Linux yet, so nothing woke the phone for an alarm.
++ *
++ * Until it has one, this RTC's alarm is an hrtimer: the A11's kernel has
++ * no cpuidle driver, so the CPUs idle in plain WFI during suspend-to-idle
++ * and their timers keep running (the tick is never frozen). When the
++ * alarm fires it reports a wakeup event, which ends s2idle. Its clock is
++ * the system's real time, which is what alarmtimer compares against.
++ * It stops working the day s2idle freezes the tick (a cpuidle driver with
++ * an s2idle state): then a hardware alarm is needed. iOS wakes the AP for
++ * time through the PMU (the ADT's pmgr ap-wake-sources: NUB.APWakeupTime,
++ * NUB.SPMIAPIRQ), which has no Linux driver yet.
++ *
++ * A module (loaded from snowcastle's modules.load), so that the PMU's RTC
++ * stays rtc0, which the kernel and Android set the time from. It binds on
++ * the A11 only.
++ */
++#include <linux/hrtimer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/rtc.h>
++#include <linux/timekeeping.h>
++
++struct xwake {
++	struct rtc_device *rtc;
++	struct device *dev;
++	struct hrtimer timer;
++	time64_t alarm;		/* seconds, real time */
++	bool enabled;
++	unsigned int fired;
++};
++
++static struct platform_device *xwake_pdev;
++static struct xwake *xwake_the;
++
++static int xwake_read_time(struct device *dev, struct rtc_time *tm)
++{
++	rtc_time64_to_tm(ktime_get_real_seconds(), tm);
++	return 0;
++}
++
++static void xwake_arm(struct xwake *x)
++{
++	hrtimer_cancel(&x->timer);
++	if (x->enabled)
++		hrtimer_start(&x->timer, ktime_set(x->alarm, 0), HRTIMER_MODE_ABS);
++}
++
++static int xwake_set_alarm(struct device *dev, struct rtc_wkalrm *a)
++{
++	struct xwake *x = dev_get_drvdata(dev);
++
++	x->alarm = rtc_tm_to_time64(&a->time);
++	x->enabled = a->enabled;
++	xwake_arm(x);
++	return 0;
++}
++
++static int xwake_read_alarm(struct device *dev, struct rtc_wkalrm *a)
++{
++	struct xwake *x = dev_get_drvdata(dev);
++
++	rtc_time64_to_tm(x->alarm, &a->time);
++	a->enabled = x->enabled;
++	a->pending = 0;
++	return 0;
++}
++
++static int xwake_alarm_irq_enable(struct device *dev, unsigned int enabled)
++{
++	struct xwake *x = dev_get_drvdata(dev);
++
++	x->enabled = enabled;
++	xwake_arm(x);
++	return 0;
++}
++
++static const struct rtc_class_ops xwake_ops = {
++	.read_time = xwake_read_time,
++	.set_alarm = xwake_set_alarm,
++	.read_alarm = xwake_read_alarm,
++	.alarm_irq_enable = xwake_alarm_irq_enable,
++};
++
++static enum hrtimer_restart xwake_fn(struct hrtimer *t)
++{
++	struct xwake *x = container_of(t, struct xwake, timer);
++
++	x->fired++;
++	x->enabled = false;
++	/* a hard wakeup ends s2idle; awake it only counts */
++	pm_wakeup_dev_event(x->dev, 0, true);
++	rtc_update_irq(x->rtc, 1, RTC_AF | RTC_IRQF);
++	return HRTIMER_NORESTART;
++}
++
++static int xwake_probe(struct platform_device *pdev)
++{
++	struct xwake *x;
++
++	x = devm_kzalloc(&pdev->dev, sizeof(*x), GFP_KERNEL);
++	if (!x)
++		return -ENOMEM;
++	x->dev = &pdev->dev;
++	hrtimer_setup(&x->timer, xwake_fn, CLOCK_REALTIME, HRTIMER_MODE_ABS);
++	platform_set_drvdata(pdev, x);
++	/* alarmtimer takes only an RTC whose parent may wake the system */
++	device_init_wakeup(&pdev->dev, true);
++	x->rtc = devm_rtc_allocate_device(&pdev->dev);
++	if (IS_ERR(x->rtc))
++		return PTR_ERR(x->rtc);
++	x->rtc->ops = &xwake_ops;
++	x->rtc->range_min = 0;
++	x->rtc->range_max = U32_MAX;
++	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, x->rtc->features);
++	xwake_the = x;
++	return devm_rtc_register_device(x->rtc);
++}
++
++static void xwake_remove(struct platform_device *pdev)
++{
++	struct xwake *x = platform_get_drvdata(pdev);
++
++	x->enabled = false;
++	hrtimer_cancel(&x->timer);
++	device_init_wakeup(&pdev->dev, false);
++}
++
++static struct platform_driver xwake_driver = {
++	.probe = xwake_probe,
++	.remove = xwake_remove,
++	.driver = { .name = "rtc-xdroid-wake" },
++};
++
++static int fired_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%u\n", xwake_the ? xwake_the->fired : 0);
++}
++static const struct kernel_param_ops fired_ops = { .get = fired_get };
++module_param_cb(fired, &fired_ops, NULL, 0444);
++MODULE_PARM_DESC(fired, "alarms that fired");
++
++static int __init xwake_init(void)
++{
++	int err;
++
++	if (!of_machine_is_compatible("apple,t8015"))
++		return -ENODEV;
++	err = platform_driver_register(&xwake_driver);
++
++	if (err)
++		return err;
++	xwake_pdev = platform_device_register_simple("rtc-xdroid-wake", -1, NULL, 0);
++	if (IS_ERR(xwake_pdev)) {
++		platform_driver_unregister(&xwake_driver);
++		return PTR_ERR(xwake_pdev);
++	}
++	return 0;
++}
++
++static void __exit xwake_exit(void)
++{
++	platform_device_unregister(xwake_pdev);
++	platform_driver_unregister(&xwake_driver);
++}
++module_init(xwake_init);
++module_exit(xwake_exit);
++MODULE_DESCRIPTION("x-droid: a wake alarm from an hrtimer (no hardware RTC alarm yet)");
++MODULE_LICENSE("GPL");

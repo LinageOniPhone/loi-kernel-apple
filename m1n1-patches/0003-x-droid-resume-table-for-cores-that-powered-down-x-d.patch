@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:40:59 +0100
+Subject: [PATCH] x-droid: resume table for cores that powered down
+ (x-droid.cpuidle=1)
+
+A7-A11 cores keep no state across a deep WFI: a core that powers down
+restarts at its IORVBAR, which is m1n1's _vectors_start. With the payload
+variable x-droid.cpuidle=1, kboot publishes a table of the secondary cores
+in the device tree (/chosen/x-droid,cpu-resume-table, -entries): one
+128-byte slot each with the core's MPIDR, an entry the kernel sets before
+it lets the core power down, CYC_OVRD as the core came out of reset at
+boot (the power-down field XNU idles with), and a resume counter.
+
+On reset, before anything touches the UART (the kernel owns it), the
+reset vector looks the core up in the table with its MMU off. A slot with
+an entry sends the core through the per-core setup m1n1 does at boot
+(init_cpu(), now also available quietly), clears the entry and jumps to
+it at EL1 with the MMU off, as a PSCI CPU_SUSPEND resume enters the
+kernel's cpu_resume. Anything else takes the normal path.
+
+Without x-droid.cpuidle=1 nothing is published, no slot is valid and the
+reset path is the old one (a table walk that finds nothing). Compiled on
+the Mac (C and assembly); the image links on the build machine (Rust).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile            |   1 +
+ src/chickens.c      |  19 ++++++--
+ src/chickens.h      |   1 +
+ src/kboot.c         |   3 ++
+ src/payload.c       |   4 ++
+ src/smp.c           |   2 +
+ src/start.S         |  41 ++++++++++++++++++
+ src/startup.c       |   2 +
+ src/xdroid_resume.c | 103 ++++++++++++++++++++++++++++++++++++++++++++
+ src/xdroid_resume.h |  35 +++++++++++++++
+ 10 files changed, 208 insertions(+), 3 deletions(-)
+ create mode 100644 src/xdroid_resume.c
+ create mode 100644 src/xdroid_resume.h
+
+diff --git a/Makefile b/Makefile
+index bb72266..14f9f31 100644
+--- a/Makefile
++++ b/Makefile
+@@ -173,6 +173,7 @@ OBJECTS := \
+ 	sio.o \
+ 	smc.o \
+ 	smp.o \
++	xdroid_resume.o \
+ 	spmi.o \
+ 	start.o \
+ 	startup.o \
+diff --git a/src/chickens.c b/src/chickens.c
+index 7fd4bc2..7891ed2 100644
+--- a/src/chickens.c
++++ b/src/chickens.c
+@@ -182,7 +182,7 @@ const struct midr_part_info midr_part_info_unknown = {
+ 
+ const struct midr_part_features *cpu_features = &features_unknown;
+ 
+-void init_cpu(void)
++static void init_cpu_common(bool verbose)
+ {
+     const struct midr_part_info *midr_part_info = NULL;
+     msr(OSLAR_EL1, 0);
+@@ -191,7 +191,8 @@ void init_cpu(void)
+     int part = FIELD_GET(MIDR_PART, midr);
+     int rev = (FIELD_GET(MIDR_REV_HIGH, midr) << 4) | FIELD_GET(MIDR_REV_LOW, midr);
+ 
+-    printf("  CPU part: 0x%x rev: 0x%x\n", part, rev);
++    if (verbose)
++        printf("  CPU part: 0x%x rev: 0x%x\n", part, rev);
+ 
+     for (size_t i = 0; i < sizeof(midr_parts) / sizeof(midr_parts[0]); i++) {
+         if (midr_parts[i].part == part) {
+@@ -203,7 +204,8 @@ void init_cpu(void)
+     if (!midr_part_info)
+         midr_part_info = &midr_part_info_unknown;
+ 
+-    printf("  CPU: %s\n", midr_part_info->name);
++    if (verbose)
++        printf("  CPU: %s\n", midr_part_info->name);
+ 
+     cpu_features = midr_part_info->features;
+ 
+@@ -266,3 +268,14 @@ void init_cpu(void)
+             msr(SYS_IMP_APL_AGTCNTRDIR_EL12, 0);
+     }
+ }
++
++void init_cpu(void)
++{
++    init_cpu_common(true);
++}
++
++/* x-droid: the same, without printing (a core resuming for the kernel) */
++void init_cpu_quiet(void)
++{
++    init_cpu_common(false);
++}
+diff --git a/src/chickens.h b/src/chickens.h
+index 50f776b..57d0718 100644
+--- a/src/chickens.h
++++ b/src/chickens.h
+@@ -4,5 +4,6 @@
+ #define __CHICKENS_H__
+ 
+ void init_cpu(void);
++void init_cpu_quiet(void);
+ 
+ #endif
+diff --git a/src/kboot.c b/src/kboot.c
+index 4830106..8c502dd 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -3,6 +3,7 @@
+ #include <stdint.h>
+ 
+ #include "kboot.h"
++#include "xdroid_resume.h"
+ #include "adt.h"
+ #include "apcie_nvme.h"
+ #include "akf_fw.h"
+@@ -3148,6 +3149,8 @@ int kboot_prepare_dt(void *fdt)
+         return -1;
+     if (dt_set_cpus())
+         return -1;
++    if (xdroid_resume_publish(dt, fdt_path_offset(dt, "/chosen")))
++        bail("FDT: couldn't publish the x-droid CPU resume table\n");
+     if (dt_set_mac_addresses())
+         return -1;
+     if (dt_set_wifi())
+diff --git a/src/payload.c b/src/payload.c
+index 9f2bbf1..373fe9a 100644
+--- a/src/payload.c
++++ b/src/payload.c
+@@ -13,6 +13,7 @@
+ #include "kboot.h"
+ #include "mitigations.h"
+ #include "smp.h"
++#include "xdroid_resume.h"
+ #include "utils.h"
+ 
+ #include "libfdt/libfdt.h"
+@@ -214,6 +215,9 @@ static bool check_var(u8 **p)
+         mitigations_configure(val);
+     } else if (IS_VAR("tso=")) {
+         enable_tso = val[0] == '1';
++    } else if (IS_VAR("x-droid.cpuidle=")) {
++        /* publish the CPU resume table (xdroid_resume.c) to the kernel */
++        xdroid_cpuidle_enable = val[0] == '1';
+     } else if (IS_VAR("x-droid.park=")) {
+         /* a hex mask of CPU indices to power down before the kernel */
+         park_mask = 0;
+diff --git a/src/smp.c b/src/smp.c
+index 7fae70f..f01f707 100644
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ 
+ #include "smp.h"
++#include "xdroid_resume.h"
+ #include "adt.h"
+ #include "aic.h"
+ #include "aic_regs.h"
+@@ -69,6 +70,7 @@ void smp_secondary_entry(void)
+     printf("  Index: %d (table: %p)\n\n", target_cpu, me);
+ 
+     me->mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
++    xdroid_reset_ovrd[target_cpu] = xdroid_take_reset_ovrd();
+ 
+     sysop("dmb sy");
+     me->flag = 1;
+diff --git a/src/start.S b/src/start.S
+index aa11e18..2562549 100644
+--- a/src/start.S
++++ b/src/start.S
+@@ -106,6 +106,13 @@ _start:
+     bl _start_c
+     b .
+ 
++/* x-droid: the kernel's resume entry, MMU off, EL1 (xdroid_resume_c) */
++.globl xdroid_resume_jump
++.type xdroid_resume_jump, @function
++xdroid_resume_jump:
++    isb
++    br x0
++
+ start_el3:
+     bl exception_initialize
+     adrp x8, _stack_bot_el3
+@@ -147,6 +154,40 @@ exc_unk:
+ .globl cpu_reset
+ .type cpu_reset, @function
+ cpu_reset:
++    /*
++     * x-droid: a core coming back from power-down (A7-A11 keep no state
++     * across a deep WFI) whose slot in xdroid_resume_table has an entry
++     * goes back to the kernel (xdroid_resume_c). Registers only until its
++     * own stack is set; nothing touches the UART, which the kernel owns.
++     * MMU and caches are off: the table is kept clean to PoC by writers.
++     */
++    mrs x0, MPIDR_EL1
++    and x0, x0, #0xffffff
++    orr x0, x0, #(1 << 63)          /* XDROID_RESUME_VALID */
++    adrp x1, xdroid_resume_table
++    add x1, x1, :lo12:xdroid_resume_table
++    mov x2, #0                      /* slot */
++1:
++    ldr x3, [x1]                    /* mpidr | valid */
++    cmp x3, x0
++    b.ne 2f
++    ldr x3, [x1, #8]                /* entry */
++    cbz x3, 3f                      /* our slot, no entry: the normal path */
++    adrp x4, xdroid_resume_stacks
++    add x4, x4, :lo12:xdroid_resume_stacks
++    add x5, x2, #1
++    mov x6, #0x2000                 /* XDROID_RESUME_STACK */
++    madd x4, x5, x6, x4
++    mov sp, x4
++    mov x0, x2
++    bl xdroid_resume_c
++    b .
++2:
++    add x1, x1, #128                /* sizeof(struct xdroid_resume) */
++    add x2, x2, #1
++    cmp x2, #24                     /* MAX_CPUS */
++    b.lo 1b
++3:
+     mov w0, 'O'
+     bl debug_putc
+ 
+diff --git a/src/startup.c b/src/startup.c
+index 61afe16..d70b1fa 100644
+--- a/src/startup.c
++++ b/src/startup.c
+@@ -10,6 +10,7 @@
+ #include "types.h"
+ #include "uart.h"
+ #include "utils.h"
++#include "xdroid_resume.h"
+ #include "xnuboot.h"
+ 
+ u64 boot_args_addr;
+@@ -225,6 +226,7 @@ void _cpu_reset_c(void *stack)
+ 
+     printf("\n  Stack base: %p\n", stack);
+     printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));
++    xdroid_note_reset(); /* before init_cpu() changes CYC_OVRD */
+     init_cpu();
+     printf("  Running in EL%lu\n\n", mrs(CurrentEL) >> 2);
+ 
+diff --git a/src/xdroid_resume.c b/src/xdroid_resume.c
+new file mode 100644
+index 0000000..45881d0
+--- /dev/null
++++ b/src/xdroid_resume.c
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "xdroid_resume.h"
++#include "chickens.h"
++#include "cpu_regs.h"
++#include "libfdt/libfdt.h"
++#include "memory.h"
++#include "midr.h"
++#include "string.h"
++#include "smp.h"
++#include "utils.h"
++
++#define XDROID_RESUME_STACK 0x2000
++
++bool xdroid_cpuidle_enable = false;
++
++/*
++ * Read by the reset path (start.S) with the MMU and caches off: kept clean
++ * to the point of coherency by everyone who writes it. In .data, not .bss:
++ * its zeros come with the image, so a secondary starting at boot (before
++ * anything was published, possibly before CPU0's zeroing of .bss reached
++ * DRAM) can never find a stale slot.
++ */
++struct xdroid_resume xdroid_resume_table[MAX_CPUS] ALIGNED(128) __attribute__((section(".data")));
++u8 xdroid_resume_stacks[MAX_CPUS][XDROID_RESUME_STACK] ALIGNED(16);
++
++/*
++ * CYC_OVRD as each secondary came out of reset, before init_cpu() changed
++ * it: the power-down field the hardware starts with, which XNU idles
++ * with (it never writes that field in cpu_idle()). Noted in the reset
++ * path, stored by index in smp_secondary_entry() next to the spin table.
++ */
++static u64 reset_ovrd_tmp;
++u64 xdroid_reset_ovrd[MAX_CPUS];
++
++void xdroid_note_reset(void)
++{
++    u64 midr = mrs(MIDR_EL1);
++    int part = FIELD_GET(MIDR_PART, midr);
++
++    /* A11 only: CYC_OVRD is readable on the cores m1n1 unlocks */
++    if (part != MIDR_PART_T8015_MONSOON && part != MIDR_PART_T8015_MISTRAL)
++        return;
++    reset_ovrd_tmp = mrs(SYS_IMP_APL_CYC_OVRD);
++}
++
++u64 xdroid_take_reset_ovrd(void)
++{
++    u64 v = reset_ovrd_tmp;
++
++    reset_ovrd_tmp = 0;
++    return v;
++}
++
++void xdroid_resume_jump(u64 entry);
++
++/*
++ * From start.S, on this core's own resume stack, MMU off: the setup m1n1
++ * does on every core at boot (init_cpu(), quietly: the UART belongs to the
++ * kernel), then the kernel's entry. Never returns.
++ */
++void xdroid_resume_c(int idx)
++{
++    struct xdroid_resume *r = &xdroid_resume_table[idx];
++    u64 entry = r->entry;
++
++    init_cpu_quiet();
++
++    /* a stray reset later must not jump into an old context */
++    r->entry = 0;
++    r->resumes++;
++    sysop("dsb sy");
++
++    xdroid_resume_jump(entry);
++}
++
++int xdroid_resume_publish(void *dt, int chosen)
++{
++    if (!xdroid_cpuidle_enable)
++        return 0;
++
++    memset(xdroid_resume_table, 0, sizeof(xdroid_resume_table));
++    for (int i = 0; i < MAX_CPUS; i++) {
++        if (!smp_is_alive(i))
++            continue;
++        u64 mpidr = smp_get_mpidr(i) & 0xffffff;
++        xdroid_resume_table[i].mpidr = mpidr | XDROID_RESUME_VALID;
++        xdroid_resume_table[i].reset_ovrd = xdroid_reset_ovrd[i];
++    }
++    dc_civac_range(xdroid_resume_table, sizeof(xdroid_resume_table));
++
++    if (fdt_setprop_u64(dt, chosen, "x-droid,cpu-resume-table", (u64)xdroid_resume_table))
++        return -1;
++    if (fdt_setprop_u32(dt, chosen, "x-droid,cpu-resume-entries", MAX_CPUS))
++        return -1;
++    printf("x-droid: CPU resume table at %p (%d entries)\n", xdroid_resume_table, MAX_CPUS);
++    return 0;
++}
++
++/* start.S walks the table with these constants */
++_Static_assert(sizeof(struct xdroid_resume) == 128, "start.S: slot size");
++_Static_assert(MAX_CPUS == 24, "start.S: slot count");
++_Static_assert(XDROID_RESUME_STACK == 0x2000, "start.S: stack size");
+diff --git a/src/xdroid_resume.h b/src/xdroid_resume.h
+new file mode 100644
+index 0000000..afb2f1e
+--- /dev/null
++++ b/src/xdroid_resume.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef XDROID_RESUME_H
++#define XDROID_RESUME_H
++
++#include "types.h"
++
++/*
++ * x-droid: resume of A7-A11 cores from power-down (docs/POWER.md in
++ * x-droid). These cores keep no state across a deep WFI: they restart at
++ * their IORVBAR, which is m1n1's _vectors_start. With x-droid.cpuidle=1
++ * m1n1 publishes this table to the kernel (/chosen/x-droid,cpu-resume-table)
++ * and, on reset, sends a core whose entry is set back to the kernel after
++ * the per-core setup it does at boot.
++ */
++
++#define XDROID_RESUME_VALID BIT(63) /* in mpidr: a slot m1n1 filled */
++
++struct xdroid_resume {
++    u64 mpidr;      /* MPIDR_EL1 & 0xffffff, | XDROID_RESUME_VALID */
++    u64 entry;      /* kernel's resume entry (physical, MMU off, EL1); 0: none */
++    u64 reset_ovrd; /* SYS_IMP_APL_CYC_OVRD as the core came out of reset at boot */
++    u64 resumes;    /* resumes through this path, for the kernel's diagnostics */
++    u64 pad[12];    /* one slot per 128-byte line: the kernel cleans and
++                       invalidates its own slot, never a neighbour's */
++};
++
++extern bool xdroid_cpuidle_enable;
++
++void xdroid_note_reset(void);
++u64 xdroid_take_reset_ovrd(void);
++extern u64 xdroid_reset_ovrd[];
++int xdroid_resume_publish(void *dt, int chosen);
++
++#endif

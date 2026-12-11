@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 12:31:41 +0100
+Subject: [PATCH] kboot: x-droid: pass the rows hidden above the framebuffer
+
+get_notchless_fb() moves the framebuffer below the notch and reports only
+the rows under it; the display keeps scanning out the whole panel from
+video.base. Pass the number of hidden rows as x-droid,hidden-rows on the
+framebuffer node, so x-droid's GPU driver can render the whole panel,
+including the areas left and right of the notch.
+---
+ src/kboot.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index b3a9639..4830106 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -220,6 +220,15 @@ static int dt_set_fb(void)
+     if (fdt_setprop_u32(dt, fb, "stride", cur_boot_args.video.stride))
+         bail("FDT: couldn't set framebuffer stride\n");
+ 
++    /*
++     * x-droid: the rows get_notchless_fb() hid above the framebuffer (the
++     * display still scans out the whole panel from video.base), so a driver
++     * that renders into the scanout buffer can cover the whole panel.
++     */
++    if (fb_height != cur_boot_args.video.height &&
++        fdt_setprop_u32(dt, fb, "x-droid,hidden-rows", cur_boot_args.video.height - fb_height))
++        bail("FDT: couldn't set framebuffer x-droid,hidden-rows\n");
++
+     const char *format = NULL;
+ 
+     switch (cur_boot_args.video.depth & 0xff) {
+-- 
+2.54.0 (Apple Git-157)
+
