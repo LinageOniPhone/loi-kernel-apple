@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+case ${1:-} in check|jump) ;; *) echo 'usage: ram-hop check|jump' >&2; exit 2;; esac
+[ ! -f /second-stage ]
+tr '\000' '\n' </proc/device-tree/compatible | grep -qx apple,d221
+[ "$(cat /sys/devices/system/cpu/possible)" = 0 ]
+[ "$(cat /sys/devices/system/cpu/online)" = 0 ]
+[ "$(cat /sys/kernel/kexec_loaded)" = 0 ]
+[ "$(cat /proc/sys/kernel/kexec_load_disabled)" = 0 ]
+[ -r /proc/modules ] && [ -z "$(cat /proc/modules)" ] || exit 1
+for n in /sys/class/nvme/* /sys/class/block/nvme* /sys/module/powervr* /sys/module/apple_aop; do
+    [ ! -e "$n" ] || { echo "Refusing handover with $n present" >&2; exit 1; }
+done
+cd /next
+sha256sum -c checksums
+args=$(cat cmdline)
+orchard-warm-restart -n Image initrd "$args"
+[ "$(cat /sys/kernel/kexec_loaded)" = 1 ]
+orchard-warm-restart -u
+[ "$(cat /sys/kernel/kexec_loaded)" = 0 ]
+if [ "$1" = jump ]; then
+    exec orchard-warm-restart Image initrd "$args"
+fi
