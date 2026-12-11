@@ -46,6 +46,14 @@ def main():
             ],
         }],
     }
+    recipe["inputs"]["kernelcache"] = base_recipe["inputs"]["kernelcache"]
+    recipe["outputs"].append({
+        "destination": "lib/firmware/apple/t8015-smartio.bin",
+        "sha256": "8c3bbf8ffa1eb7d8864e9bdaa2242ba8fdbc953dca8ccb367bbbf5b0b3717517",
+        "steps": [{"step": "section-from-kernelcache@1", "input": "kernelcache",
+                   "bundle": "com.apple.driver.AppleT8015SmartIO",
+                   "segment": "__DATA", "section": "__firmware"}],
+    })
     with tempfile.TemporaryDirectory(prefix="loi-clp-") as work:
         data = Path(work) / "data"
         build = Path(work) / "build"
@@ -59,14 +67,14 @@ def main():
              "--type", "peripheral", "--out", str(build)],
             check=True, timeout=90,
         )
-        firmware = (build / FIRMWARE_PATH).read_bytes()
-        if hashlib.sha256(firmware).hexdigest() != OUTPUT_HASH:
-            raise ValueError("unexpected CS42L75 firmware SHA-256")
-        destination = out / FIRMWARE_PATH
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("xb") as file:
-            file.write(firmware)
-        print(destination)
+        for entry in recipe["outputs"]:
+            firmware = (build / entry["destination"]).read_bytes()
+            if hashlib.sha256(firmware).hexdigest() != entry["sha256"]:
+                raise ValueError(f"unexpected firmware hash for {entry['destination']}")
+            destination = out / entry["destination"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(firmware)
+            print(destination)
 
 
 if __name__ == "__main__":

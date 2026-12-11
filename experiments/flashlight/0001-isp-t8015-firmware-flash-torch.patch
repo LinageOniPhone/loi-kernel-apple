@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LinageOniPhone Contributors <loi@localhost>
+Date: Sat, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH] media: apple: t8010-isp: Offer the iPhone X's torch without a
+ strobe GPIO
+
+Applies on top of experiments/h10isp/0001-camera-isp-t8015.patch.
+
+The T8015 match data already sets torch_max = 255 and the rear camera
+.torch = true, but isp_has_torch() also requires strobe-gpios, and the
+D22/D221 ADTs have none: product/camera has flash = 1 and the isp node
+camera-strobe-color-cal = syscfg/STRB, yet no strobe/flash function or
+GPIO exists anywhere in either ADT (checked with a full ADT walk of
+d22.adt.bin and d221.adt.bin from iOS 16.7.16). Its flash drivers sit
+on the ISP firmware's own I2C, as on the A10. So on the iPhone X the
+"white:flash" LED and the V4L2 flash controls were never registered.
+
+Add a boolean apple,firmware-flash: the board has a flash that the
+firmware enables without an AP strobe line. Set it in t8015-x.dtsi.
+Nothing is sent to the flash until userspace writes the LED or the
+V4L2 control.
+
+Host-tested: t8010_isp.o builds W=1 clean (clang, arm64); t8015-d22.dtb
+and t8015-d221.dtb build and carry the property. Not tested on hardware:
+whether the A11 firmware's CMD_CH_TORCH_ON (0x603) lights the LEDs and
+its level scale are still unknown.
+Assisted-by: LLM
+---
+diff --git a/Documentation/devicetree/bindings/media/apple,t8010-isp.yaml b/Documentation/devicetree/bindings/media/apple,t8010-isp.yaml
+index 9797122b1..3b6091084 100644
+--- a/Documentation/devicetree/bindings/media/apple,t8010-isp.yaml
++++ b/Documentation/devicetree/bindings/media/apple,t8010-isp.yaml
+@@ -99,6 +99,12 @@ properties:
+   strobe-gpios:
+     maxItems: 1
+     description: the flash's supply enable, on the boards that have a flash
++
++  apple,firmware-flash:
++    type: boolean
++    description: the board has a rear flash that the ISP firmware enables
++      itself, with no strobe line on the application processor (the iPhone
++      X), so the torch is offered without strobe-gpios
+       (the iPhones and iPad Pro 2 models) only; the torch exists only with it
+ 
+   apple,platform-id:
+diff --git a/arch/arm64/boot/dts/apple/t8015-x.dtsi b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+index 36094124a..86474e4ec 100644
+--- a/arch/arm64/boot/dts/apple/t8015-x.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+@@ -18,6 +18,11 @@ &isp {
+ 	pmu-reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_HIGH>;
+ 	apple,platform-id = <0xa2>;
+ 	apple,telephoto;
++	/*
++	 * ADT product/camera flash = 1, but no strobe GPIO anywhere in the
++	 * D22/D221 ADTs: the ISP firmware drives the rear flash itself.
++	 */
++	apple,firmware-flash;
+ 	firmware-name = "apple/isp-t8015-d22.bin";
+ 	status = "okay";
+ };
+diff --git a/drivers/media/platform/apple/isp/t8010_isp.c b/drivers/media/platform/apple/isp/t8010_isp.c
+index 7e08206b9..6fb0ce7e7 100644
+--- a/drivers/media/platform/apple/isp/t8010_isp.c
++++ b/drivers/media/platform/apple/isp/t8010_isp.c
+@@ -440,6 +440,7 @@ struct t8010_isp {
+ 	struct regulator_bulk_data rails[6];
+ 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
+ 	struct gpio_desc *strobe;
++	bool fw_flash;			/* a flash with no strobe GPIO (apple,firmware-flash) */
+ 	struct gpio_desc *pmu_reset;		/* the camera PMU's reset line (A11) */
+ 	struct pinctrl *pinctrl;
+ 	struct pinctrl_state *pins[3];		/* GPIO, function 1, function 2 */
+@@ -3441,11 +3442,14 @@ static const u32 isp_s8000_torch_levels[] = { 1, 3, 5, 6 };
+ 
+ /*
+  * Only a board with a flash has the torch: its DT wires the flash's enable
+- * (strobe-gpios). The iPads with these ISPs have no flash and no torch.
++ * (strobe-gpios), or says the firmware reaches the flash without one
++ * (apple,firmware-flash: the iPhone X's ADT has a flash but no strobe pin on
++ * the AP, its flash drivers sit on the ISP's own I2C). The iPads with these
++ * ISPs have no flash and no torch.
+  */
+ static bool isp_has_torch(struct t8010_isp *isp)
+ {
+-	return isp->soc->torch_max && isp->strobe;
++	return isp->soc->torch_max && (isp->strobe || isp->fw_flash);
+ }
+ 
+ static int isp_set_torch(struct t8010_isp *isp, u32 level)
+@@ -4362,6 +4366,7 @@ static int isp_probe(struct platform_device *pdev)
+ 	isp->strobe = devm_gpiod_get_optional(dev, "strobe", GPIOD_OUT_LOW);
+ 	if (IS_ERR(isp->strobe))
+ 		return PTR_ERR(isp->strobe);
++	isp->fw_flash = of_property_read_bool(dev->of_node, "apple,firmware-flash");
+ 	isp->pmu_reset = devm_gpiod_get_optional(dev, "pmu-reset", GPIOD_OUT_LOW);
+ 	if (IS_ERR(isp->pmu_reset))
+ 		return PTR_ERR(isp->pmu_reset);

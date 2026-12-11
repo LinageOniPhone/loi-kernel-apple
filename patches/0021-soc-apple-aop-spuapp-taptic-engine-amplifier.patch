@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LinageOniPhone Contributors <loi@localhost>
+Date: Sat, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 0021] soc: apple: aop-spuapp: Switch the Taptic Engine's
+ amplifier
+
+The A11 counterpart of Orchard's A12 change bc16c18407b1 ("clk:
+apple-aop-audio: Switch the Taptic Engine's amplifier", in 0018). On the
+iPhone 8/X the AOP's SPUApp service owns the Taptic Engine's amplifier
+('arc', ADT SPUApp spkamp-config_arc) next to the bottom speaker's. The
+driver already reads apple,arc-config and can configure and switch 'arc'
+(apple_spuapp_amp_state), but nothing ever asked it to.
+
+Offer the 'arc' amplifier on the bottom amplifier's component as a second
+output behind a "Haptics" DAPM switch, off by default: while it is on, a
+playing stream switches the actuator's amplifier to PLAY, and off again
+afterwards. Nothing changes unless userspace turns the switch on, and
+nothing is sent unless the DT gives apple,arc-config. An "off" is only
+sent after an "on" that worked (the firmware does not take an off for an
+amplifier that is off).
+
+The samples reach the actuator only once the card sends a third TX slot
+(t8020-speakers' cfg-haptic-pcm:4 path, 0018) and the codec forwards it
+to the amplifier bus; on d221 that needs a 3-slot cpu TX mask in the
+board's sound node, which this patch does not touch.
+
+Host-tested: builds W=1 clean (clang, arm64, CONFIG_APPLE_AOP_SPUAPP=m).
+Not yet tested on hardware.
+Assisted-by: LLM
+---
+diff --git a/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml b/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
+index ceea92efb..f444b5381 100644
+--- a/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
++++ b/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
+@@ -231,7 +231,10 @@ properties:
+         const: 0
+         description:
+           The bottom speaker's amplifier as a DAI, where it takes its
+-          samples from a codec's bus that a sound card describes.
++          samples from a codec's bus that a sound card describes. With
++          apple,arc-config the DAI also offers the Taptic Engine's
++          amplifier on the same bus, behind a switch that is off by
++          default.
+ 
+       apple,btmspk-config:
+         $ref: /schemas/types.yaml#/definitions/uint8-array
+diff --git a/drivers/soc/apple/aop-spuapp.c b/drivers/soc/apple/aop-spuapp.c
+index ccad4363f..b601233b8 100644
+--- a/drivers/soc/apple/aop-spuapp.c
++++ b/drivers/soc/apple/aop-spuapp.c
+@@ -21,6 +21,13 @@
+  * A state change answers 0xe00002d5 (busy) while the amplifier ramps, and
+  * reading the property back gives the result once it is done.
+  *
++ * On the iPhone 8 and X the Taptic Engine's amplifier listens on the CS42L75
++ * codec's amplifier bus like the bottom one (its slot is in its
++ * configuration), so the bottom amplifier's component offers it as a second
++ * output behind a "Haptics" switch, off by default: while that is on, a
++ * playing stream switches the actuator's amplifier on too. The A12's AOP
++ * audio service does the same for its AmpManager ('arc ').
++ *
+  * The firmware stops (and the AOP has to be restarted) on an "off" for a
+  * line that is not on. The two lines are therefore clocks, whose counts the
+  * clock framework keeps.
+@@ -75,6 +82,7 @@ struct apple_spuapp {
+ 	struct apple_spuapp_amp amps[2];
+ 	struct apple_spuapp_clk clk[2];
+ 	struct clk_hw_onecell_data *clk_data;
++	bool arc_on;			/* the Taptic Engine's amplifier, by the DAPM switch */
+ };
+ 
+ /* A property set: 0 and the service's IOReturn in @status, or an error */
+@@ -253,16 +261,51 @@ static int spuapp_btm_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *
+ 	return 0;
+ }
+ 
++/*
++ * The Taptic Engine's amplifier, only when the card's DT gave its
++ * configuration (apple,arc-config). An "off" only follows an "on" that
++ * worked, as the firmware does not take one for an amplifier that is off.
++ */
++static int spuapp_haptic_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
++			       int event)
++{
++	struct apple_spuapp *sp =
++		snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
++	int ret;
++
++	if (SND_SOC_DAPM_EVENT_ON(event)) {
++		if (!sp->amps[1].len)
++			return 0;
++		ret = apple_spuapp_amp_state(sp, "arc", APPLE_SPUAPP_AMP_PLAY);
++		sp->arc_on = !ret;
++		return ret;
++	}
++	if (sp->arc_on)
++		apple_spuapp_amp_state(sp, "arc", APPLE_SPUAPP_AMP_OFF);
++	sp->arc_on = false;
++	return 0;
++}
++
++/* Off by default: the actuator plays only what is meant for it */
++static const struct snd_kcontrol_new spuapp_haptic_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
++
+ static const struct snd_soc_dapm_widget spuapp_btm_widgets[] = {
+ 	SND_SOC_DAPM_AIF_IN("RX", "Playback", 0, SND_SOC_NOPM, 0, 0),
+ 	SND_SOC_DAPM_OUT_DRV_E("Bottom Amp", SND_SOC_NOPM, 0, 0, NULL, 0, spuapp_btm_event,
+ 			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+ 	SND_SOC_DAPM_OUTPUT("SPK"),
++	SND_SOC_DAPM_SWITCH("Haptics", SND_SOC_NOPM, 0, 0, &spuapp_haptic_switch),
++	SND_SOC_DAPM_OUT_DRV_E("Haptic Amp", SND_SOC_NOPM, 0, 0, NULL, 0, spuapp_haptic_event,
++			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
++	SND_SOC_DAPM_OUTPUT("HAPTIC"),
+ };
+ 
+ static const struct snd_soc_dapm_route spuapp_btm_routes[] = {
+ 	{ "Bottom Amp", NULL, "RX" },
+ 	{ "SPK", NULL, "Bottom Amp" },
++	{ "Haptics", "Switch", "RX" },
++	{ "Haptic Amp", NULL, "Haptics" },
++	{ "HAPTIC", NULL, "Haptic Amp" },
+ };
+ 
+ static const struct snd_soc_component_driver spuapp_btm_component = {
