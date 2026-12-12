@@ -4,7 +4,7 @@ Date: Sat, 12 Dec 2026 00:00:00 +0000
 Subject: [PATCH] media: apple: t8010-isp: Offer the iPhone X's torch without a
  strobe GPIO
 
-Applies on top of experiments/h10isp/0001-camera-isp-t8015.patch.
+Applies on top of patches/0022-media-apple-isp-t8015-h10isp-camera.patch.
 
 The T8015 match data already sets torch_max = 255 and the rear camera
 .torch = true, but isp_has_torch() also requires strobe-gpios, and the

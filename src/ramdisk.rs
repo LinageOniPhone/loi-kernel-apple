@@ -1,6 +1,7 @@
 //! Flatten `modules_install` output into the layout Android's first-stage init
 //! loads from: every module in `/lib/modules/`, `modules.dep` with absolute
-//! `/lib/modules/<name>.ko` paths, and `modules.load` listing all of them.
+//! `/lib/modules/<name>.ko` paths, and `modules.load` listing all of them
+//! except the bring-up drivers in [`HELD_BACK`].
 //!
 //! All modules go in the ramdisk so drivers that need firmware (brcmfmac, touch)
 //! probe while the ramdisk's `/lib/firmware` is still the root; no vendor
@@ -19,6 +20,13 @@ const PASSTHROUGH: [&str; 2] = ["modules.alias", "modules.softdep"];
 /// in-tree module (`powervr.ko`), kept alongside it in `/lib/modules/` for A/B testing.
 const A11_GPU_OOT_MODULE: &str = "powervr-t8015.ko";
 const A11_GPU_INTREE_MODULE: &str = "powervr.ko";
+/// Bring-up drivers shipped in `/lib/modules/` but left out of `modules.load`:
+/// nothing probes them at boot until they are verified on hardware. Load by
+/// hand (`modprobe -d /lib/modules <name>` or `insmod`).
+const HELD_BACK: [&str; 1] = [
+    // H10 ISP camera + torch (patches 0022/0023): first T8015 boards to run it.
+    "t8010_isp.ko",
+];
 
 fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -64,6 +72,7 @@ pub fn flatten(install: &Path, out: &Path) -> Result<usize> {
         })
         .filter(|name| seen.contains(name))
         .filter(|name| !(has_oot_gpu && name == A11_GPU_INTREE_MODULE))
+        .filter(|name| !HELD_BACK.contains(&name.as_str()))
         .collect();
     if has_oot_gpu && !load_list.iter().any(|name| name == A11_GPU_OOT_MODULE) {
         load_list.push(A11_GPU_OOT_MODULE.to_owned());
@@ -116,6 +125,44 @@ mod tests {
             "apple-sart.ko\nnvme-apple.ko\n"
         );
         assert!(out.join("nvme-apple.ko").is_file() && out.join("modules.alias").is_file());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn ships_held_back_modules_without_loading_them() {
+        let tmp = std::env::temp_dir().join(format!("loi-ramdisk-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let install = tmp.join("lib/modules/7.3.0");
+        let out = tmp.join("flat");
+        fs::create_dir_all(install.join("kernel/media")).unwrap();
+        fs::write(install.join("kernel/media/videodev.ko"), b"v").unwrap();
+        fs::write(install.join("kernel/media/t8010_isp.ko"), b"i").unwrap();
+        fs::write(
+            install.join("modules.dep"),
+            "kernel/media/videodev.ko:
+kernel/media/t8010_isp.ko: kernel/media/videodev.ko
+",
+        )
+        .unwrap();
+        fs::write(
+            install.join("modules.order"),
+            "kernel/media/videodev.o
+kernel/media/t8010_isp.o
+",
+        )
+        .unwrap();
+
+        assert_eq!(flatten(&install, &out).unwrap(), 2);
+        assert!(out.join("t8010_isp.ko").is_file());
+        assert!(
+            fs::read_to_string(out.join("modules.dep"))
+                .unwrap()
+                .contains("/lib/modules/t8010_isp.ko: /lib/modules/videodev.ko\n")
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("modules.load")).unwrap(),
+            "videodev.ko\n"
+        );
         fs::remove_dir_all(tmp).unwrap();
     }
 

@@ -26,20 +26,6 @@ index 52cff6936c92..e899d3737776 100644
  F:	drivers/iio/pressure/apple_aop_pressure.c
  F:	drivers/soc/apple/aop.c
  F:	include/linux/soc/apple/aop.h
-diff --git a/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml b/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
-index eb0b85c43329..ceea92efb41e 100644
---- a/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
-+++ b/Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
-@@ -201,7 +201,8 @@ properties:
-       "#sound-dai-cells":
-         const: 0
-         description:
--          A12 only. The speaker amplifier the firmware runs, as a DAI.
-+          A12 only. The amplifiers the firmware runs, the bottom speaker's
-+          and the Taptic Engine's, as a DAI.
- 
-     required:
-       - compatible
 diff --git a/drivers/iio/light/Kconfig b/drivers/iio/light/Kconfig
 index 20e5bffc5cec..4107cb5ee620 100644
 --- a/drivers/iio/light/Kconfig

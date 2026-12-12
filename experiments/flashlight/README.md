@@ -1,7 +1,7 @@
 # iPhone X rear flash as a torch
 
-`0001-isp-t8015-firmware-flash-torch.patch` goes on top of
-`experiments/h10isp/0001-camera-isp-t8015.patch`. Apply both to a clean tree
+`patches/0023-media-apple-isp-t8015-firmware-flash-torch.patch` goes on top of
+`patches/0022-media-apple-isp-t8015-h10isp-camera.patch`. Apply both to a clean tree
 at the pin in `upstream.toml`.
 
 ## Why it is needed

@@ -22,8 +22,8 @@ Use a separate source tree at the pin in `upstream.toml`, with the LOI kernel
 patches already applied. From the kernel repository:
 
 ```sh
-git -C /path/to/test-linux apply --check "$PWD/experiments/h10isp/0001-camera-isp-t8015.patch"
-git -C /path/to/test-linux apply "$PWD/experiments/h10isp/0001-camera-isp-t8015.patch"
+git -C /path/to/test-linux apply --check "$PWD/patches/0022-media-apple-isp-t8015-h10isp-camera.patch"
+git -C /path/to/test-linux apply "$PWD/patches/0022-media-apple-isp-t8015-h10isp-camera.patch"
 cargo run --release -- build --source /path/to/test-linux --out out/h10isp-kernel
 python3 experiments/h10isp/prepare-firmware.py d221 ../orchard out/h10isp-firmware
 ```

@@ -12,22 +12,22 @@ CONFIG_MEMFD_ASHMEM_SHIM (ashmem ioctl compatibility layer wired into
 shmem_file_operations).
 
 ---
- Documentation/ABI/testing/sysfs-class-android_usb |  16 ++
- drivers/usb/gadget/Kconfig                        |  11 +
- drivers/usb/gadget/Makefile                       |   1 +
- drivers/usb/gadget/android_configfs_uevent.c      | 328 ++++++++++++++++++++++
- drivers/usb/gadget/android_configfs_uevent.h      | 150 ++++++++++
- drivers/usb/gadget/composite.c                    |   7 +
- drivers/usb/gadget/configfs.c                     |  24 +-
- include/linux/usb/android_configfs_uevent.h       |  58 ++++
- include/linux/usb/composite.h                     |   3 +
- mm/Kconfig                                        |  12 +
- mm/Makefile                                       |   1 +
- mm/memfd-ashmem-shim-internal.h                   |  52 ++++
- mm/memfd-ashmem-shim.c                            | 213 ++++++++++++++
- mm/memfd-ashmem-shim.h                            |  21 ++
- mm/shmem.c                                        |  19 ++
- 15 files changed, 915 insertions(+), 1 deletion(-)
+  Documentation/ABI/testing/sysfs-class-android_usb |  16 +
+  drivers/usb/gadget/Kconfig                        |  11 +
+  drivers/usb/gadget/Makefile                       |   1 +
+  drivers/usb/gadget/android_configfs_uevent.c      | 338 ++++++++++++++++++++++
+  drivers/usb/gadget/android_configfs_uevent.h      | 150 ++++++++++
+  drivers/usb/gadget/composite.c                    |   7 +
+  drivers/usb/gadget/configfs.c                     |  24 +-
+  include/linux/usb/android_configfs_uevent.h       |  58 ++++
+  include/linux/usb/composite.h                     |   3 +
+  mm/Kconfig                                        |  12 +
+  mm/Makefile                                       |   1 +
+  mm/memfd-ashmem-shim-internal.h                   |  52 ++++
+  mm/memfd-ashmem-shim.c                            | 213 ++++++++++++++
+  mm/memfd-ashmem-shim.h                            |  21 ++
+  mm/shmem.c                                        |  19 ++
+  15 files changed, 925 insertions(+), 1 deletion(-)
 
 diff --git a/Documentation/ABI/testing/sysfs-class-android_usb b/Documentation/ABI/testing/sysfs-class-android_usb
 new file mode 100644
@@ -86,10 +86,10 @@ index 33f1ef91b..370b39303 100644
  obj-$(CONFIG_USB_GADGET)	+= udc/ function/ legacy/
 diff --git a/drivers/usb/gadget/android_configfs_uevent.c b/drivers/usb/gadget/android_configfs_uevent.c
 new file mode 100644
-index 000000000..109222269
+index 000000000..633e8de1d
 --- /dev/null
 +++ b/drivers/usb/gadget/android_configfs_uevent.c
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,338 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright 2011-2024 Google LLC

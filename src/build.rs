@@ -29,6 +29,7 @@ pub fn build(upstream: &Upstream, boards: &PlatformManifest, opts: &BuildOptions
     let source = fs::canonicalize(&opts.source)?;
     let out = fs::canonicalize(&opts.out)?;
     let repo = fs::canonicalize(&opts.repo)?;
+    crate::patches::sync(&source, &repo.join("patches"))?;
     let obj = out.join("obj");
     let make = |targets: &[&str]| make(&source, &obj, &boards.platform.arch, opts.jobs, targets);
 

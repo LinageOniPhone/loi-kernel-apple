@@ -1,0 +1,17 @@
+[package]
+name = "isp-cap"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "List the iPhone X (T8015 H10 ISP) V4L2 cameras and capture an NV12 frame"
+
+# Standalone: not a member of loi-kbuild's package.
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
