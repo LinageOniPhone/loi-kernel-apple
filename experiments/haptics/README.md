@@ -106,8 +106,21 @@ The sequence included three 100 ms pulses at 170 Hz and two 40 ms pulses
 at 150 Hz. The audio HAL was paused to release the speaker PCM and restarted
 afterward. DAPM showed the Haptic Amp switching on during a separate pulse.
 
-This confirms physical actuation on d221. Concurrent speaker playback,
-Android app vibration and d22 remain unverified.
+This confirms physical actuation on d221.
+
+## Android result (d221, 2026-12-12)
+
+Android vibrates through the `IVibrator/default` service that
+[loi-vendor-a11 patch 0007](https://github.com/LinageOniPhone/loi-vendor-a11/blob/main/patches/0007-audio-taptic-vibrator.patch)
+adds to the audio HAL. The audio HAL opens the speaker as 4 channels
+(pad, left, right, haptic), mixes vibration waveforms into channel 3, and
+switches `Haptics Switch` on only around each waveform. With no stream
+running, it plays the waveform on its own PCM. `dumpsys vibrator_manager`
+reports `vibratorIds = [0]` with `ON_CALLBACK, PERFORM_CALLBACK,
+AMPLITUDE_CONTROL`. The tester confirmed Android vibration works after
+`cmd vibrator_manager` played a one-shot and predefined click effects.
+
+Still unverified: vibration during simultaneous speaker playback, and d22.
 
 ## On-device validation
 
@@ -133,9 +146,12 @@ Boot with `--usb-console`. The binary is `out/audio-haptics-work/taptic-test/tap
   ordinary 2-ch playback powers `arc` while slot 14 is not driven by DMA.
   What the MCA puts in a masked slot (zero or hi-Z) is unverified.
   `taptic-diag` refuses to run in that state, and `reset` clears it.
-- The haptic channel shares the speaker PCM. A vibrator HAL would have to
-  share it with the audio HAL, or use a dedicated MCA5 (SIO 0x78) DAI, which
-  is what iOS uses and whose A11 codec routing is unknown.
-  `bridges/subsystems.toml` keeps `haptics` as `withheld`.
+- The haptic channel shares the speaker PCM, so the vibrator HAL lives in the
+  audio HAL process. iOS uses a dedicated MCA5 (SIO 0x78) DAI instead, whose
+  A11 codec routing is unknown.
+- Because the path is unprotected, the HAL allows at most 100 ms of
+  vibration per 2.1 s. Longer effects are cut short. A double-click (two
+  20 ms taps with a 90 ms gap) counts its gap too, so its second tap can be
+  cut off.
 - Individual slot assignments are inferred from source and ADT agreement.
   The bus signals have not been captured.
