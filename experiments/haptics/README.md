@@ -99,14 +99,26 @@ and runs `routing-check.py`, which models 0018's detection and padding and
 mca.c's crop, and checks the codec ops, the SPUApp blobs and the 0019/0021
 presence.
 
-## On-device validation order (for whoever boots it)
+## Hardware result (d221, 2026-12-12)
+
+The tester felt vibration during a five-pulse diagnostic run on an iPhone X.
+The sequence included three 100 ms pulses at 170 Hz and two 40 ms pulses
+at 150 Hz. The audio HAL was paused to release the speaker PCM and restarted
+afterward. DAPM showed the Haptic Amp switching on during a separate pulse.
+
+This confirms physical actuation on d221. Concurrent speaker playback,
+Android app vibration and d22 remain unverified.
+
+## On-device validation
 
 Boot with `--usb-console`. The binary is `out/audio-haptics-work/taptic-test/taptic-diag`.
 
 1. Run plain stereo playback first (Android AudioTrack or the HAL as usual).
-   It must sound unchanged. `taptic-diag check` must pass.
-2. Run `taptic-diag pulse --arm` (defaults). Check dmesg for the SPUApp `arc`
-   PLAY and OFF lines, and feel for a single short tick.
+   It must sound unchanged. Pause the audio HAL to release the PCM before
+   running `taptic-diag check`. Restore the HAL after testing, even on failure.
+2. Run `taptic-diag pulse --arm` (defaults). Feel for a short tick and
+   confirm the switch returns to off. Successful PLAY and OFF commands can
+   be silent in dmesg. Check DAPM power state during the pulse if needed.
 3. Only if that is clean, try `--dbfs -16` or `--ms 40`. Stay within the
    tool's bounds.
 4. If anything misbehaves, run `taptic-diag reset`. Removing the third mask
@@ -125,5 +137,5 @@ Boot with `--usb-console`. The binary is `out/audio-haptics-work/taptic-test/tap
   share it with the audio HAL, or use a dedicated MCA5 (SIO 0x78) DAI, which
   is what iOS uses and whose A11 codec routing is unknown.
   `bridges/subsystems.toml` keeps `haptics` as `withheld`.
-- Never tested on hardware. The SoC→codec→`arc` chain is inferred from
-  source and ADT agreement, not from a capture.
+- Individual slot assignments are inferred from source and ADT agreement.
+  The bus signals have not been captured.
